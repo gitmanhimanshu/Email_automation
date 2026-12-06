@@ -4,6 +4,7 @@ The OAuth proxy hands us a live access token per request, so nothing is stored
 and nothing is refreshed here.
 """
 import base64
+import secrets
 from email.message import EmailMessage
 
 import httpx
@@ -11,6 +12,16 @@ from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 
 USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo"
+
+
+def generate_message_id(sender=None):
+    """Generate an RFC 5322 Message-ID so replies can reference this email."""
+    domain = "setu.mimanasa.online"
+    if sender and "@" in sender:
+        candidate = sender.rsplit("@", 1)[1].strip().strip(">")
+        if candidate:
+            domain = candidate
+    return f"<setu.{secrets.token_hex(12)}@{domain}>"
 
 
 def service_for(access_token):
@@ -42,7 +53,19 @@ async def fetch_identity(access_token):
     }
 
 
-def build_message(to, subject, body, sender, cc=None, attachment_bytes=None, attachment_filename=None):
+def build_message(
+    to,
+    subject,
+    body,
+    sender,
+    cc=None,
+    attachment_bytes=None,
+    attachment_filename=None,
+    thread_id=None,
+    message_id=None,
+    in_reply_to=None,
+    references=None,
+):
     message = EmailMessage()
     message["To"] = to
     message["Subject"] = subject
@@ -50,7 +73,14 @@ def build_message(to, subject, body, sender, cc=None, attachment_bytes=None, att
         message["From"] = sender
     if cc:
         message["Cc"] = cc
-        
+    if message_id:
+        message["Message-ID"] = message_id
+    if in_reply_to:
+        message["In-Reply-To"] = in_reply_to
+        message["References"] = references or in_reply_to
+    elif references:
+        message["References"] = references
+
     if sender == "himanshuyada70@gmail.com":
         text_footer = "\n\n--\n🚀 Sent via Setu — an MCP-based Gmail automation platform built by Himanshu Yadav (himanshuyada70@gmail.com)\n🔗 https://setu.mimanasa.online"
         html_body = body.replace("\n", "<br>")
@@ -83,13 +113,29 @@ def build_message(to, subject, body, sender, cc=None, attachment_bytes=None, att
             subtype="pdf",
             filename=filename,
         )
-    
-    return {"raw": base64.urlsafe_b64encode(message.as_bytes()).decode()}
+
+    payload = {"raw": base64.urlsafe_b64encode(message.as_bytes()).decode()}
+    if thread_id:
+        payload["threadId"] = thread_id
+    return payload
 
 
-def send(access_token, to, subject, body, sender=None, cc=None, attachment_bytes=None, attachment_filename=None):
+def send(
+    access_token,
+    to,
+    subject,
+    body,
+    sender=None,
+    cc=None,
+    attachment_bytes=None,
+    attachment_filename=None,
+    thread_id=None,
+    in_reply_to=None,
+    references=None,
+):
     """Send one email. Failures come back as data so one bad row in a batch
     does not abort the rest."""
+    rfc_message_id = generate_message_id(sender)
     try:
         payload = build_message(
             to,
@@ -99,6 +145,10 @@ def send(access_token, to, subject, body, sender=None, cc=None, attachment_bytes
             cc,
             attachment_bytes=attachment_bytes,
             attachment_filename=attachment_filename,
+            thread_id=thread_id,
+            message_id=rfc_message_id,
+            in_reply_to=in_reply_to,
+            references=references,
         )
         sent = (
             service_for(access_token)
@@ -107,6 +157,22 @@ def send(access_token, to, subject, body, sender=None, cc=None, attachment_bytes
             .send(userId="me", body=payload)
             .execute()
         )
-        return {"success": True, "to": to, "subject": subject, "message_id": sent["id"]}
+        return {
+            "success": True,
+            "to": to,
+            "subject": subject,
+            "message_id": sent["id"],
+            "thread_id": sent.get("threadId") or thread_id,
+            "rfc_message_id": rfc_message_id,
+            "in_reply_to": in_reply_to,
+        }
     except Exception as exc:
-        return {"success": False, "to": to, "subject": subject, "error": str(exc)}
+        return {
+            "success": False,
+            "to": to,
+            "subject": subject,
+            "error": str(exc),
+            "thread_id": thread_id,
+            "rfc_message_id": rfc_message_id,
+            "in_reply_to": in_reply_to,
+        }

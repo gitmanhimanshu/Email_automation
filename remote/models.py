@@ -32,3 +32,10 @@ class Application(BaseModel):
     resume_format: str | None = Field(
         default=None, description="'both' | 'link_only' | 'pdf_only'"
     )
+    reply_to_send_id: int | None = Field(
+        default=None,
+        description=(
+            "Optional original send_id (from get_followups_due or get_sent_history) "
+            "to send this email as a same-thread Gmail reply"
+        ),
+    )

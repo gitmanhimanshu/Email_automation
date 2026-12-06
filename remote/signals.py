@@ -43,7 +43,7 @@ def _hours_since(value):
     return (datetime.now(timezone.utc) - moment).total_seconds() / 3600
 
 
-def classify(send):
+def classify(send, cold_after_days=COLD_AFTER_DAYS):
     """One send -> {signal, headline, action, priority}.
 
     priority orders a mixed list so the assistant leads with what matters.
@@ -81,7 +81,7 @@ def classify(send):
             "priority": 3,
         }
 
-    if hours_since_sent is not None and hours_since_sent >= COLD_AFTER_DAYS * 24:
+    if hours_since_sent is not None and hours_since_sent >= cold_after_days * 24:
         return {
             "signal": "cold",
             "headline": f"{who} — sent {_ago(hours_since_sent)}, never opened",
@@ -130,4 +130,194 @@ def summarize(sends):
         "counts": counts,
         "needs_attention": [i for i in items if i["priority"] <= 2],
         "items": items,
+    }
+
+
+def _reply_subject(subject):
+    text = (subject or "").strip()
+    if not text:
+        return "Following up"
+    if text.lower().startswith("re:"):
+        return text
+    return f"Re: {text}"
+
+
+def build_followup_plan(
+    threads,
+    cold_after_days=COLD_AFTER_DAYS,
+    min_gap_days=3,
+    max_followups=3,
+    signal_filter=None,
+    limit=50,
+):
+    """Turn conversation threads into an actionable follow-up cadence queue."""
+    due_items = []
+    counts = {}
+
+    for thread in threads:
+        followup_count = thread.get("followup_count") or 0
+        if followup_count >= max_followups:
+            continue
+
+        last_sent_at = thread.get("last_sent_at") or thread.get("sent_at")
+        hours_since_last = _hours_since(last_sent_at)
+        hours_since_open = _hours_since(thread.get("last_opened_at"))
+
+        last_sent_dt = _parse(last_sent_at)
+        last_open_dt = _parse(thread.get("last_opened_at"))
+        opened_after_last_send = (
+            last_open_dt is not None
+            and last_sent_dt is not None
+            and last_open_dt > last_sent_dt
+        )
+
+        # Evaluate signal relative to the latest message in the thread so an
+        # already-sent follow-up resets the cold timer.
+        eval_row = dict(thread)
+        eval_row["sent_at"] = last_sent_at
+        sig = classify(eval_row, cold_after_days=cold_after_days)
+        signal = sig["signal"]
+
+        min_gap_hours = max(1, min_gap_days) * 24
+        is_due = False
+        urgency = "low"
+        strategy = "same_thread_reply"
+        recommendation = sig["action"]
+
+        if signal == "hot":
+            if followup_count == 0 or opened_after_last_send or (
+                hours_since_last is not None and hours_since_last >= min_gap_hours
+            ):
+                is_due = True
+                urgency = "high"
+                strategy = "same_thread_reply"
+                recommendation = (
+                    "Strong engagement — reply in the same thread today while top of mind "
+                    "using the existing Re: subject."
+                )
+        elif signal == "warm":
+            if hours_since_last is not None and hours_since_last >= 24 and (
+                followup_count == 0 or opened_after_last_send or hours_since_last >= min_gap_hours
+            ):
+                is_due = True
+                urgency = "medium"
+                strategy = "same_thread_reply"
+                recommendation = (
+                    "Recently opened — send a short, polite bump in the same Gmail thread."
+                )
+        elif signal == "opened":
+            if hours_since_last is not None and hours_since_last >= min_gap_hours:
+                is_due = True
+                urgency = "medium"
+                strategy = "same_thread_value_add"
+                recommendation = (
+                    "Opened earlier with no follow-up since — reply in-thread with a brief "
+                    "value-add note or relevant work highlight."
+                )
+        elif signal == "cold":
+            required_cold_hours = max(cold_after_days * 24, min_gap_hours if followup_count > 0 else 0)
+            if hours_since_last is not None and hours_since_last >= required_cold_hours:
+                is_due = True
+                urgency = "medium"
+                strategy = "change_subject_or_bump"
+                if thread.get("has_tracked_link", True):
+                    recommendation = (
+                        f"Sent {_ago(hours_since_last)} with 0 link opens — ask the user if "
+                        "they want to try a sharper subject line (or send a same-thread bump) "
+                        "and double-check the address."
+                    )
+                else:
+                    recommendation = (
+                        f"Sent {_ago(hours_since_last)} (no tracked link was attached) — "
+                        "worth a polite follow-up in the same thread."
+                    )
+
+        if not is_due:
+            continue
+
+        counts[signal] = counts.get(signal, 0) + 1
+        if signal_filter and signal != signal_filter:
+            continue
+
+        orig_subj = thread.get("subject") or thread.get("latest_subject")
+        suggested_subject = (
+            _reply_subject(orig_subj)
+            if strategy != "change_subject_or_bump"
+            else orig_subj
+        )
+
+        due_items.append(
+            {
+                "send_id": thread["send_id"],
+                "latest_send_id": thread.get("latest_send_id"),
+                "to_email": thread["to_email"],
+                "company": thread.get("company"),
+                "original_subject": orig_subj,
+                "suggested_subject": suggested_subject,
+                "thread_id": thread.get("thread_id"),
+                "can_reply_in_thread": bool(
+                    thread.get("thread_id") or thread.get("rfc_message_id")
+                ),
+                "followup_number": followup_count + 1,
+                "signal": signal,
+                "urgency": urgency,
+                "strategy": strategy,
+                "priority": sig["priority"],
+                "headline": sig["headline"],
+                "recommendation": recommendation,
+                "open_count": thread.get("open_count") or 0,
+                "days_since_last_sent": (
+                    int(hours_since_last // 24) if hours_since_last is not None else 0
+                ),
+                "sent_at": thread.get("sent_at"),
+                "last_sent_at": last_sent_at,
+                "last_opened_at": thread.get("last_opened_at"),
+                "link_name": thread.get("link_name"),
+            }
+        )
+
+    due_items.sort(
+        key=lambda i: (
+            i["priority"],
+            -(i.get("open_count") or 0),
+            -(i.get("days_since_last_sent") or 0),
+        )
+    )
+
+    digest_parts = []
+    if counts.get("hot"):
+        digest_parts.append(
+            f"{counts['hot']} hot (opened 3+ times — follow up in-thread today)"
+        )
+    if counts.get("warm"):
+        digest_parts.append(
+            f"{counts['warm']} warm (opened in the last 48h — good time for a short reply)"
+        )
+    if counts.get("opened"):
+        digest_parts.append(
+            f"{counts['opened']} opened earlier (due for a value-add follow-up)"
+        )
+    if counts.get("cold"):
+        digest_parts.append(
+            f"{counts['cold']} cold (sent {cold_after_days}+ days ago with 0 opens — "
+            "consider changing the subject line)"
+        )
+
+    digest = (
+        "; ".join(digest_parts)
+        if digest_parts
+        else "No follow-ups due right now — recent emails are still in the waiting window."
+    )
+
+    return {
+        "total_threads_checked": len(threads),
+        "total_due": sum(counts.values()),
+        "counts": counts,
+        "digest": digest,
+        "due": due_items[: max(1, limit)],
+        "waiting_or_capped": max(0, len(threads) - sum(counts.values())),
+        "note": (
+            "An open means the tracked link was fetched, not proof they read the email. "
+            "Someone can also read an email without clicking the link."
+        ),
     }

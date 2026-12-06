@@ -33,16 +33,21 @@ CREATE TABLE IF NOT EXISTS users (
     updated_at   TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS sends (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    google_sub  TEXT NOT NULL,
-    to_email    TEXT NOT NULL,
-    company     TEXT,
-    subject     TEXT,
-    source_url  TEXT,
-    message_id  TEXT,
-    success     INTEGER NOT NULL,
-    error       TEXT,
-    sent_at     TEXT NOT NULL
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    google_sub     TEXT NOT NULL,
+    to_email       TEXT NOT NULL,
+    company        TEXT,
+    subject        TEXT,
+    source_url     TEXT,
+    message_id     TEXT,
+    thread_id      TEXT,
+    rfc_message_id TEXT,
+    in_reply_to    TEXT,
+    parent_send_id INTEGER,
+    is_followup    INTEGER NOT NULL DEFAULT 0,
+    success        INTEGER NOT NULL,
+    error          TEXT,
+    sent_at        TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_sends_user ON sends (google_sub, sent_at);
 CREATE INDEX IF NOT EXISTS idx_sends_target ON sends (google_sub, to_email);
@@ -102,16 +107,21 @@ CREATE TABLE IF NOT EXISTS users (
     updated_at   TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS sends (
-    id          BIGSERIAL PRIMARY KEY,
-    google_sub  TEXT NOT NULL,
-    to_email    TEXT NOT NULL,
-    company     TEXT,
-    subject     TEXT,
-    source_url  TEXT,
-    message_id  TEXT,
-    success     INTEGER NOT NULL,
-    error       TEXT,
-    sent_at     TEXT NOT NULL
+    id             BIGSERIAL PRIMARY KEY,
+    google_sub     TEXT NOT NULL,
+    to_email       TEXT NOT NULL,
+    company        TEXT,
+    subject        TEXT,
+    source_url     TEXT,
+    message_id     TEXT,
+    thread_id      TEXT,
+    rfc_message_id TEXT,
+    in_reply_to    TEXT,
+    parent_send_id INTEGER,
+    is_followup    INTEGER NOT NULL DEFAULT 0,
+    success        INTEGER NOT NULL,
+    error          TEXT,
+    sent_at        TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_sends_user ON sends (google_sub, sent_at);
 CREATE INDEX IF NOT EXISTS idx_sends_target ON sends (google_sub, to_email);
@@ -225,6 +235,12 @@ MIGRATIONS = [
     ("sends", "open_count", "INTEGER NOT NULL DEFAULT 0"),
     ("sends", "first_opened_at", "TEXT"),
     ("sends", "last_opened_at", "TEXT"),
+    # Same-thread follow-up tracking: Gmail threadId + RFC 5322 Message-ID chain.
+    ("sends", "thread_id", "TEXT"),
+    ("sends", "rfc_message_id", "TEXT"),
+    ("sends", "in_reply_to", "TEXT"),
+    ("sends", "parent_send_id", "INTEGER"),
+    ("sends", "is_followup", "INTEGER NOT NULL DEFAULT 0"),
     # What a saved link actually is ("backend work - Postgres, Go, queues"), so
     # the assistant can match one to a job description instead of guessing from
     # a bare name like "resume2".
@@ -247,6 +263,7 @@ def init():
             _add_column(conn, table, column, decl)
             
         conn.execute("CREATE INDEX IF NOT EXISTS idx_sends_track ON sends (track_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_sends_thread ON sends (google_sub, thread_id)")
 
         _migrate_resume_link(conn)
         _migrate_default_link(conn)
@@ -645,6 +662,7 @@ def lifetime_stats(google_sub):
     }
 
 def record_sends(google_sub, results):
+    now = _now()
     rows = [
         (
             google_sub,
@@ -653,12 +671,17 @@ def record_sends(google_sub, results):
             r.get("subject"),
             r.get("source_url"),
             r.get("message_id"),
+            r.get("thread_id"),
+            r.get("rfc_message_id"),
+            r.get("in_reply_to"),
+            r.get("parent_send_id"),
+            1 if r.get("is_followup") else 0,
             1 if r.get("success") else 0,
             r.get("error"),
             r.get("track_id"),
             r.get("tracked_link"),
             r.get("link_name"),
-            _now(),
+            now,
         )
         for r in results
     ]
@@ -667,8 +690,10 @@ def record_sends(google_sub, results):
             """
             INSERT INTO sends
                 (google_sub, to_email, company, subject, source_url,
-                 message_id, success, error, track_id, tracked_link, link_name, sent_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 message_id, thread_id, rfc_message_id, in_reply_to,
+                 parent_send_id, is_followup, success, error, track_id,
+                 tracked_link, link_name, sent_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """
         )
         if using_postgres():
@@ -676,6 +701,157 @@ def record_sends(google_sub, results):
                 cur.executemany(query, rows)
         else:
             conn.executemany(query, rows)
+
+
+def get_send(google_sub, send_id):
+    """Fetch one send row owned by this user."""
+    with _db() as conn:
+        return _one(
+            conn,
+            "SELECT * FROM sends WHERE google_sub = ? AND id = ?",
+            (google_sub, send_id),
+        )
+
+
+def latest_send_to(google_sub, to_email):
+    """Most recent successful send to this email address."""
+    if not to_email:
+        return None
+    with _db() as conn:
+        return _one(
+            conn,
+            """
+            SELECT * FROM sends
+            WHERE google_sub = ? AND LOWER(to_email) = ? AND success = 1
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (google_sub, to_email.strip().lower()),
+        )
+
+
+def get_thread_context(google_sub, send_id=None, to_email=None):
+    """Resolve Gmail threadId and RFC 5322 In-Reply-To/References for a follow-up."""
+    target = None
+    if send_id is not None:
+        row = get_send(google_sub, send_id)
+        if row and row.get("success"):
+            target = row
+    elif to_email:
+        target = latest_send_to(google_sub, to_email)
+
+    if not target:
+        return None
+
+    root_id = target.get("parent_send_id") or target["id"]
+    tid = target.get("thread_id")
+
+    with _db() as conn:
+        if tid:
+            msgs = _rows(
+                conn,
+                """
+                SELECT * FROM sends
+                WHERE google_sub = ? AND success = 1
+                  AND (thread_id = ? OR id = ? OR parent_send_id = ?)
+                ORDER BY id ASC
+                """,
+                (google_sub, tid, root_id, root_id),
+            )
+        else:
+            msgs = _rows(
+                conn,
+                """
+                SELECT * FROM sends
+                WHERE google_sub = ? AND success = 1
+                  AND (id = ? OR parent_send_id = ?)
+                ORDER BY id ASC
+                """,
+                (google_sub, root_id, root_id),
+            )
+
+    if not msgs:
+        msgs = [target]
+
+    rfc_ids = [m["rfc_message_id"] for m in msgs if m.get("rfc_message_id")]
+    resolved_tid = next((m["thread_id"] for m in reversed(msgs) if m.get("thread_id")), None)
+    root_msg = msgs[0]
+    latest_msg = msgs[-1]
+
+    return {
+        "root_send_id": root_msg["id"],
+        "latest_send_id": latest_msg["id"],
+        "thread_id": resolved_tid,
+        "in_reply_to": rfc_ids[-1] if rfc_ids else None,
+        "references": " ".join(rfc_ids) if rfc_ids else None,
+        "original_subject": root_msg.get("subject"),
+        "latest_subject": latest_msg.get("subject"),
+        "to_email": target["to_email"],
+        "company": target.get("company") or root_msg.get("company"),
+        "source_url": target.get("source_url") or root_msg.get("source_url"),
+        "link_name": target.get("link_name") or root_msg.get("link_name"),
+        "followup_count": max(0, len(msgs) - 1),
+    }
+
+
+def followup_threads(google_sub, max_rows=1000):
+    """Aggregate successful sends into conversation threads for follow-up evaluation."""
+    with _db() as conn:
+        rows = _rows(
+            conn,
+            """
+            SELECT id, to_email, company, subject, source_url, message_id,
+                   thread_id, rfc_message_id, in_reply_to, parent_send_id,
+                   is_followup, track_id, tracked_link, link_name,
+                   open_count, first_opened_at, last_opened_at, sent_at
+            FROM sends
+            WHERE google_sub = ? AND success = 1
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (google_sub, max_rows),
+        )
+
+    rows.reverse()
+    groups = {}
+    for r in rows:
+        key = r.get("thread_id") or f"root:{r.get('parent_send_id') or r['id']}"
+        groups.setdefault(key, []).append(r)
+
+    threads = []
+    for msgs in groups.values():
+        root = msgs[0]
+        latest = msgs[-1]
+        opens = sum((m.get("open_count") or 0) for m in msgs)
+        first_opens = [m["first_opened_at"] for m in msgs if m.get("first_opened_at")]
+        last_opens = [m["last_opened_at"] for m in msgs if m.get("last_opened_at")]
+        tid = next((m["thread_id"] for m in reversed(msgs) if m.get("thread_id")), None)
+        rfc_id = next((m["rfc_message_id"] for m in reversed(msgs) if m.get("rfc_message_id")), None)
+
+        threads.append(
+            {
+                "send_id": root["id"],
+                "latest_send_id": latest["id"],
+                "to_email": root["to_email"],
+                "company": root.get("company") or latest.get("company"),
+                "subject": root.get("subject"),
+                "latest_subject": latest.get("subject"),
+                "source_url": root.get("source_url"),
+                "thread_id": tid,
+                "rfc_message_id": rfc_id,
+                "sent_at": root.get("sent_at"),
+                "last_sent_at": latest.get("sent_at"),
+                "followup_count": max(0, len(msgs) - 1),
+                "open_count": opens,
+                "first_opened_at": min(first_opens) if first_opens else None,
+                "last_opened_at": max(last_opens) if last_opens else None,
+                "has_tracked_link": any(bool(m.get("track_id")) for m in msgs),
+                "link_name": root.get("link_name") or latest.get("link_name"),
+            }
+        )
+
+    threads.sort(key=lambda t: (t.get("last_sent_at") or "", t["latest_send_id"]), reverse=True)
+    return threads
 
 def recent_sends(google_sub, limit=20, offset=0, sort="recent"):
     order_clause = (

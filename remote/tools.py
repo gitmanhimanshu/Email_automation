@@ -408,58 +408,77 @@ async def verify_hr_emails(candidates: list[Candidate]) -> dict:
     }
 
 
-@mcp.tool
-async def send_application(
-    to: str,
-    subject: str,
-    body: str,
-    company: str | None = None,
-    source_url: str | None = None,
-    include_link: bool = True,
-    link_name: str | None = None,
-    attach_pdf: bool = True,
-    resume_format: str = "both",
-    pdf_path: str | None = None,
-) -> dict:
-    """Send ONE email from the user's Gmail. Irreversible.
-
-    Despite the name, this sends any email the user asks for - a job
-    application, a meeting request, a follow-up, a greeting. For a job seeker
-    it refuses until a resume link is saved; other roles have no such gate.
-
-    Resume format options:
-    - `resume_format="both"` (default): includes the Drive link in the email body AND attaches the resume as a PDF file.
-    - `resume_format="link_only"`: only includes the Drive link in the body (no file attachment).
-    - `resume_format="pdf_only"`: attaches the resume as a PDF file without appending the Drive link text.
-
-    If attach_pdf is True and resume_format in ("both", "pdf_only"), Setu automatically fetches the PDF from the user's saved Google Drive link (or optional `pdf_path`) and attaches it as a PDF (e.g. Resume_Himanshu_Yadav.pdf).
-    """
-    access_token, identity = await current_user()
-    sub = identity["sub"]
-    storage.upsert_user(sub, identity["email"], identity.get("name"))
-    user = storage.get_user(sub) or {}
-
+def _check_send_gates(user, sub):
+    """Return an error dict if this user cannot send right now, else None."""
     problem = link_problem(user)
     if problem:
-        return {"success": False, "to": to, "error": problem, "needs": "role_or_link"}
+        return {"success": False, "error": problem, "needs": "role_or_link"}
 
     problem = plan_problem(user, sub)
     if problem:
-        return {"success": False, "to": to, "error": problem, "needs": "subscription"}
+        return {"success": False, "error": problem, "needs": "subscription"}
 
-    if config.VERIFY_HR_EMAILS:
-        check = await asyncio.to_thread(verify.check, to, source_url, company)
-        if not check["ok"]:
-            return {"success": False, "to": to, "error": "; ".join(check["reasons"])}
-
-    plan = user.get("plan", "free")
-    if plan == "free":
+    if user.get("plan", "free") == "free":
         used = storage.sent_today(sub)
         if used >= config.FREE_DAILY_SEND_LIMIT:
             return {
                 "success": False,
-                "error": f"Daily limit reached ({used}/{config.FREE_DAILY_SEND_LIMIT}). Free plan allows {config.FREE_DAILY_SEND_LIMIT} emails per day. Try tomorrow or upgrade to Pro for unlimited emails.",
+                "error": (
+                    f"Daily limit reached ({used}/{config.FREE_DAILY_SEND_LIMIT}). "
+                    f"Free plan allows {config.FREE_DAILY_SEND_LIMIT} emails per day. "
+                    "Try tomorrow or upgrade to Pro for unlimited emails."
+                ),
             }
+    return None
+
+
+async def _send_one(
+    access_token,
+    identity,
+    user,
+    *,
+    to,
+    subject,
+    body,
+    company=None,
+    source_url=None,
+    include_link=True,
+    link_name=None,
+    attach_pdf=True,
+    resume_format="both",
+    pdf_path=None,
+    pdf_cache=None,
+    reply_to_send_id=None,
+    thread_id=None,
+    in_reply_to=None,
+    references=None,
+    parent_send_id=None,
+    is_followup=False,
+):
+    """Prepare link/PDF/thread headers and send one email via Gmail.
+
+    Returns (result_dict, error_dict). Exactly one is None.
+    """
+    sub = identity["sub"]
+    role = role_of(user)
+
+    if reply_to_send_id is not None and parent_send_id is None:
+        ctx = storage.get_thread_context(sub, send_id=reply_to_send_id)
+        if not ctx:
+            return None, {
+                "success": False,
+                "to": to,
+                "error": f"No successful sent email found with send_id={reply_to_send_id}.",
+            }
+        thread_id = ctx["thread_id"]
+        in_reply_to = ctx["in_reply_to"]
+        references = ctx["references"]
+        parent_send_id = ctx["root_send_id"]
+        is_followup = True
+        company = company or ctx["company"]
+        source_url = source_url or ctx["source_url"]
+        if link_name is None:
+            link_name = ctx["link_name"]
 
     tracked_link = None
     track_id = None
@@ -477,35 +496,48 @@ async def send_application(
     if should_attach_pdf or should_include_link:
         resolved_link, resolved_link_name, problem = _resolve_link(user, sub, link_name)
         if problem:
-            return {"success": False, "to": to, "error": problem, "needs": "link_name"}
+            return None, {"success": False, "to": to, "error": problem, "needs": "link_name"}
         if resolved_link:
             if not target_for_pdf:
                 target_for_pdf = resolved_link
             if should_include_link:
                 track_id, wrapped_link = _tracked(resolved_link)
                 tracked_link = resolved_link
-                final_body = append_link(body, wrapped_link, role_of(user))
+                final_body = append_link(body, wrapped_link, role)
 
     if should_attach_pdf and target_for_pdf:
         try:
-            pdf_bytes, filename, err = await attachments.fetch_pdf(target_for_pdf, identity.get("name"))
+            if pdf_cache is not None:
+                if target_for_pdf not in pdf_cache:
+                    pdf_cache[target_for_pdf] = await attachments.fetch_pdf(
+                        target_for_pdf, identity.get("name")
+                    )
+                pdf_bytes, filename, err = pdf_cache[target_for_pdf]
+            else:
+                pdf_bytes, filename, err = await attachments.fetch_pdf(
+                    target_for_pdf, identity.get("name")
+                )
+
             if pdf_bytes:
                 attachment_bytes = pdf_bytes
                 attachment_filename = filename
             else:
                 attachment_warning = f"Could not extract PDF from link ({err})"
-                # Fallback: ensure resume link is in email body if pdf_only was selected
-                if resolved_link and not tracked_link:
+                if resolved_link and not tracked_link and (
+                    pdf_cache is None or resume_format == "pdf_only"
+                ):
                     track_id, wrapped_link = _tracked(resolved_link)
                     tracked_link = resolved_link
-                    final_body = append_link(body, wrapped_link, role_of(user))
+                    final_body = append_link(body, wrapped_link, role)
                     attachment_warning += "; fallback: resume link included in email body instead"
         except Exception as exc:
             attachment_warning = f"PDF fetch safely skipped ({exc})"
-            if resolved_link and not tracked_link:
+            if resolved_link and not tracked_link and (
+                pdf_cache is None or resume_format == "pdf_only"
+            ):
                 track_id, wrapped_link = _tracked(resolved_link)
                 tracked_link = resolved_link
-                final_body = append_link(body, wrapped_link, role_of(user))
+                final_body = append_link(body, wrapped_link, role)
                 attachment_warning += "; fallback: resume link included in email body instead"
 
     result = gmail.send(
@@ -516,6 +548,9 @@ async def send_application(
         sender=identity["email"],
         attachment_bytes=attachment_bytes,
         attachment_filename=attachment_filename,
+        thread_id=thread_id,
+        in_reply_to=in_reply_to,
+        references=references,
     )
     result.update(
         company=company,
@@ -525,10 +560,167 @@ async def send_application(
         link_name=resolved_link_name,
         attached_pdf=bool(attachment_bytes),
         pdf_filename=attachment_filename if attachment_bytes else None,
+        parent_send_id=parent_send_id,
+        is_followup=bool(is_followup),
     )
     if attachment_warning:
         result["attachment_warning"] = attachment_warning
-    storage.record_sends(identity["sub"], [result])
+    return result, None
+
+
+@mcp.tool
+async def send_application(
+    to: str,
+    subject: str,
+    body: str,
+    company: str | None = None,
+    source_url: str | None = None,
+    include_link: bool = True,
+    link_name: str | None = None,
+    attach_pdf: bool = True,
+    resume_format: str = "both",
+    pdf_path: str | None = None,
+    reply_to_send_id: int | None = None,
+) -> dict:
+    """Send ONE email from the user's Gmail. Irreversible.
+
+    Despite the name, this sends any email the user asks for - a job
+    application, a meeting request, a follow-up, a greeting. For a job seeker
+    it refuses until a resume link is saved; other roles have no such gate.
+
+    Pass `reply_to_send_id` (from `get_followups_due` or `get_sent_history`) to
+    send as a same-thread Gmail reply with `threadId`, `In-Reply-To`, and
+    `References` headers automatically set.
+
+    Resume format options:
+    - `resume_format="both"` (default): includes the Drive link in the email body AND attaches the resume as a PDF file.
+    - `resume_format="link_only"`: only includes the Drive link in the body (no file attachment).
+    - `resume_format="pdf_only"`: attaches the resume as a PDF file without appending the Drive link text.
+
+    If attach_pdf is True and resume_format in ("both", "pdf_only"), Setu automatically fetches the PDF from the user's saved Google Drive link (or optional `pdf_path`) and attaches it as a PDF (e.g. Resume_Himanshu_Yadav.pdf).
+    """
+    access_token, identity = await current_user()
+    sub = identity["sub"]
+    storage.upsert_user(sub, identity["email"], identity.get("name"))
+    user = storage.get_user(sub) or {}
+
+    denied = _check_send_gates(user, sub)
+    if denied:
+        denied.setdefault("to", to)
+        return denied
+
+    if config.VERIFY_HR_EMAILS:
+        check = await asyncio.to_thread(verify.check, to, source_url, company)
+        if not check["ok"]:
+            return {"success": False, "to": to, "error": "; ".join(check["reasons"])}
+
+    result, err = await _send_one(
+        access_token,
+        identity,
+        user,
+        to=to,
+        subject=subject,
+        body=body,
+        company=company,
+        source_url=source_url,
+        include_link=include_link,
+        link_name=link_name,
+        attach_pdf=attach_pdf,
+        resume_format=resume_format,
+        pdf_path=pdf_path,
+        reply_to_send_id=reply_to_send_id,
+    )
+    if err:
+        return err
+
+    storage.record_sends(sub, [result])
+    return result
+
+
+@mcp.tool
+async def send_followup(
+    body: str,
+    send_id: int | None = None,
+    to: str | None = None,
+    subject: str | None = None,
+    new_thread: bool = False,
+    include_link: bool = False,
+    attach_pdf: bool = False,
+    link_name: str | None = None,
+    resume_format: str = "both",
+) -> dict:
+    """Send a follow-up email replying in the same Gmail thread. Irreversible.
+
+    Looks up the previous sent email by `send_id` (preferred — from
+    `get_followups_due` or `get_sent_history`) or `to` email address.
+
+    By default (`new_thread=False`), it sets Gmail `threadId` along with
+    `In-Reply-To` and `References` headers and defaults the subject to
+    `Re: <original_subject>`, so the follow-up lands directly inside the
+    existing email conversation in HR's inbox.
+
+    For `cold` emails (sent 4+ days ago with 0 opens) where the user chooses to
+    try a completely different subject line as a fresh email, pass a new
+    `subject` and set `new_thread=True` — Setu will still record it as a
+    follow-up in your history.
+
+    `include_link` and `attach_pdf` default to `False` for same-thread replies
+    since your resume is already in the thread above; pass `True` if sending
+    with `new_thread=True` or if the user wants the resume re-attached.
+    """
+    if send_id is None and not (to or "").strip():
+        return {
+            "success": False,
+            "error": "Provide `send_id` (from get_followups_due/get_sent_history) or `to` email.",
+        }
+
+    access_token, identity = await current_user()
+    sub = identity["sub"]
+    storage.upsert_user(sub, identity["email"], identity.get("name"))
+    user = storage.get_user(sub) or {}
+
+    denied = _check_send_gates(user, sub)
+    if denied:
+        return denied
+
+    ctx = storage.get_thread_context(sub, send_id=send_id, to_email=to)
+    if not ctx:
+        return {
+            "success": False,
+            "error": (
+                "No prior successful send found to follow up on. "
+                "Call get_followups_due or get_sent_history first."
+            ),
+        }
+
+    target_email = ctx["to_email"]
+    final_subject = (subject or "").strip() or signals._reply_subject(ctx["original_subject"])
+
+    result, err = await _send_one(
+        access_token,
+        identity,
+        user,
+        to=target_email,
+        subject=final_subject,
+        body=body,
+        company=ctx["company"],
+        source_url=ctx["source_url"],
+        include_link=include_link,
+        link_name=link_name if link_name is not None else ctx["link_name"],
+        attach_pdf=attach_pdf,
+        resume_format=resume_format,
+        thread_id=None if new_thread else ctx["thread_id"],
+        in_reply_to=None if new_thread else ctx["in_reply_to"],
+        references=None if new_thread else ctx["references"],
+        parent_send_id=ctx["root_send_id"],
+        is_followup=True,
+    )
+    if err:
+        return err
+
+    storage.record_sends(sub, [result])
+    result["replied_in_thread"] = bool(not new_thread and (ctx["thread_id"] or ctx["in_reply_to"]))
+    result["followup_number"] = ctx["followup_count"] + 1
     return result
 
 
@@ -544,7 +736,8 @@ async def send_applications(
 
     Works for any kind of email, not only applications. Pass include_link=false
     to leave the user's saved link off every message in the batch. If multiple
-    links are saved, each application can name its own `link_name`.
+    links are saved, each application can name its own `link_name`, or set
+    `reply_to_send_id` to send as a same-thread Gmail follow-up.
 
     Resume format options:
     - `resume_format="both"` (default): includes the Drive link in the email body AND attaches the resume as a PDF file.
@@ -568,25 +761,13 @@ async def send_applications(
     storage.upsert_user(sub, identity["email"], identity.get("name"))
     user = storage.get_user(sub) or {}
 
-    problem = link_problem(user)
-    if problem:
-        return {"success": False, "error": problem, "needs": "role_or_link"}
-
-    problem = plan_problem(user, sub)
-    if problem:
-        return {"success": False, "error": problem, "needs": "subscription"}
+    denied = _check_send_gates(user, sub)
+    if denied:
+        return denied
 
     plan = user.get("plan", "free")
     used = storage.sent_today(sub)
-    if plan == "free":
-        remaining = config.FREE_DAILY_SEND_LIMIT - used
-        if remaining <= 0:
-            return {
-                "success": False,
-                "error": f"Daily limit reached ({used}/{config.FREE_DAILY_SEND_LIMIT}). Free plan allows {config.FREE_DAILY_SEND_LIMIT} emails per day. Try tomorrow or upgrade to Pro for unlimited emails.",
-            }
-    else:
-        remaining = None
+    remaining = (config.FREE_DAILY_SEND_LIMIT - used) if plan == "free" else None
 
     verdict = {}
     if config.VERIFY_HR_EMAILS:
@@ -600,8 +781,6 @@ async def send_applications(
         verdict = {c["email"]: c for c in checks}
 
     pause = config.DEFAULT_DELAY_SECONDS if delay_seconds is None else max(0, delay_seconds)
-    role = role_of(user)
-
     sent, skipped = [], []
     pdf_cache = {}
 
@@ -629,86 +808,36 @@ async def send_applications(
             )
             continue
 
-        tracked_link = None
-        track_id = None
-        resolved_link_name = None
-        final_body = application.body
-        attachment_bytes = None
-        attachment_filename = None
-        attachment_warning = None
-
         app_attach_pdf = application.attach_pdf if application.attach_pdf is not None else attach_pdf
         app_resume_format = application.resume_format if application.resume_format is not None else resume_format
 
-        should_attach_pdf = app_attach_pdf and (app_resume_format in ("both", "pdf_only"))
-        should_include_link = include_link and (app_resume_format in ("both", "link_only"))
-
-        target_for_pdf = None
-        resolved_link = None
-        if should_attach_pdf or should_include_link:
-            resolved_link, resolved_link_name, problem = _resolve_link(
-                user, sub, application.link_name
-            )
-            if problem:
-                skipped.append({"to": application.to, "reason": problem})
-                continue
-            if resolved_link:
-                target_for_pdf = resolved_link
-                if should_include_link:
-                    track_id, wrapped_link = _tracked(resolved_link)
-                    tracked_link = resolved_link
-                    final_body = append_link(application.body, wrapped_link, role)
-
-        if should_attach_pdf and target_for_pdf:
-            try:
-                if target_for_pdf not in pdf_cache:
-                    pdf_cache[target_for_pdf] = await attachments.fetch_pdf(target_for_pdf, identity.get("name"))
-                pdf_bytes, filename, err = pdf_cache[target_for_pdf]
-                if pdf_bytes:
-                    attachment_bytes = pdf_bytes
-                    attachment_filename = filename
-                else:
-                    attachment_warning = f"Could not extract PDF from link ({err})"
-                    if app_resume_format == "pdf_only" and resolved_link and not tracked_link:
-                        track_id, wrapped_link = _tracked(resolved_link)
-                        tracked_link = resolved_link
-                        final_body = append_link(application.body, wrapped_link, role)
-                        attachment_warning += "; fallback: resume link included in email body instead"
-            except Exception as exc:
-                attachment_warning = f"PDF fetch safely skipped ({exc})"
-                if app_resume_format == "pdf_only" and resolved_link and not tracked_link:
-                    track_id, wrapped_link = _tracked(resolved_link)
-                    tracked_link = resolved_link
-                    final_body = append_link(application.body, wrapped_link, role)
-                    attachment_warning += "; fallback: resume link included in email body instead"
-
-        result = gmail.send(
+        result, err = await _send_one(
             access_token,
-            application.to,
-            application.subject,
-            final_body,
-            sender=identity["email"],
-            attachment_bytes=attachment_bytes,
-            attachment_filename=attachment_filename,
-        )
-        result.update(
+            identity,
+            user,
+            to=application.to,
+            subject=application.subject,
+            body=application.body,
             company=application.company,
             source_url=application.source_url,
-            track_id=track_id,
-            tracked_link=tracked_link,
-            link_name=resolved_link_name,
-            attached_pdf=bool(attachment_bytes),
-            pdf_filename=attachment_filename if attachment_bytes else None,
+            include_link=include_link,
+            link_name=application.link_name,
+            attach_pdf=app_attach_pdf,
+            resume_format=app_resume_format,
+            pdf_cache=pdf_cache,
+            reply_to_send_id=application.reply_to_send_id,
         )
-        if attachment_warning:
-            result["attachment_warning"] = attachment_warning
+        if err:
+            skipped.append({"to": application.to, "reason": err["error"]})
+            continue
+
         sent.append(result)
 
         if pause and len(sent) < len(applications):
             await asyncio.sleep(pause)
 
     if sent:
-        storage.record_sends(identity["sub"], sent)
+        storage.record_sends(sub, sent)
 
     succeeded = sum(1 for r in sent if r["success"])
     return {
@@ -718,7 +847,7 @@ async def send_applications(
         "skipped": len(skipped),
         "skipped_details": skipped,
         "results": sent,
-        "remaining_today": max(0, remaining - succeeded),
+        "remaining_today": max(0, remaining - succeeded) if remaining is not None else None,
     }
 
 
@@ -769,6 +898,7 @@ async def get_my_stats() -> dict:
         "subscription_ends_at": user.get("subscription_ends_at"),
         "recent": [
             {
+                "id": r.get("id"),
                 "to_email": r["to_email"],
                 "company": r["company"],
                 "subject": r["subject"],
@@ -777,6 +907,9 @@ async def get_my_stats() -> dict:
                 "open_count": r.get("open_count") or 0,
                 "last_opened_at": r.get("last_opened_at"),
                 "link_name": r.get("link_name"),
+                "thread_id": r.get("thread_id"),
+                "is_followup": bool(r.get("is_followup")),
+                "parent_send_id": r.get("parent_send_id"),
             }
             for r in history[:5]
         ],
@@ -815,6 +948,7 @@ async def get_link_activity(limit: int = 50) -> dict:
         "counts": activity["counts"],
         "needs_attention": [
             {
+                "send_id": i.get("id"),
                 "company": i.get("company"),
                 "to_email": i.get("to_email"),
                 "signal": i["signal"],
@@ -828,6 +962,7 @@ async def get_link_activity(limit: int = 50) -> dict:
         ],
         "all": [
             {
+                "send_id": i.get("id"),
                 "company": i.get("company"),
                 "to_email": i.get("to_email"),
                 "subject": i.get("subject"),
@@ -845,3 +980,55 @@ async def get_link_activity(limit: int = 50) -> dict:
             "proof that the recipient read the email."
         ),
     }
+
+
+@mcp.tool
+async def get_followups_due(
+    cold_after_days: int = 4,
+    min_gap_days: int = 3,
+    max_followups: int = 3,
+    signal_filter: str | None = None,
+    limit: int = 50,
+) -> dict:
+    """Find sent emails due for a follow-up, grouped by engagement signal.
+
+    Uses Setu's open-signal cadence logic (`hot`, `warm`, `opened`, `cold`)
+    evaluated per conversation thread (using `last_sent_at` and `followup_count`
+    so threads you already followed up on recently won't keep reappearing):
+
+      - `hot` / `warm` / `opened`: recommend replying in the SAME Gmail thread
+        via `send_followup(send_id=...)` with the suggested `Re:` subject so HR
+        sees the original email context immediately.
+      - `cold` (0 opens after `cold_after_days` days): highlight how many
+        companies never opened the email, and ask the user whether they want to
+        follow up with a sharper subject line (`new_thread=True` or same-thread
+        bump).
+
+    Present the `digest` and actionable companies clearly to the user, ask
+    whether they want to proceed (and whether to vary the subject for cold
+    leads), show drafts, and then call `send_followup` or `send_applications`
+    (with `reply_to_send_id`).
+    """
+    cleaned_filter = None
+    if signal_filter:
+        cleaned_filter = signal_filter.strip().lower()
+        if cleaned_filter not in ("hot", "warm", "opened", "cold"):
+            return {
+                "success": False,
+                "error": "signal_filter must be one of: hot, warm, opened, cold",
+            }
+
+    _, identity = await current_user()
+    sub = identity["sub"]
+    storage.upsert_user(sub, identity["email"], identity.get("name"))
+
+    threads = storage.followup_threads(sub)
+    plan = signals.build_followup_plan(
+        threads,
+        cold_after_days=max(1, cold_after_days),
+        min_gap_days=max(1, min_gap_days),
+        max_followups=max(1, max_followups),
+        signal_filter=cleaned_filter,
+        limit=max(1, min(100, limit)),
+    )
+    return {"success": True, **plan}

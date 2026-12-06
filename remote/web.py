@@ -850,6 +850,7 @@ async def api_stats(request):
             "company_opens_total_pages": max(1, (total_companies_opened + company_limit - 1) // company_limit),
             "recent": [
                 {
+                    "id": r.get("id"),
                     "to_email": r["to_email"],
                     "company": r["company"],
                     "subject": r["subject"],
@@ -860,6 +861,9 @@ async def api_stats(request):
                     "first_opened_at": r.get("first_opened_at"),
                     "last_opened_at": r.get("last_opened_at"),
                     "link_name": r.get("link_name"),
+                    "thread_id": r.get("thread_id"),
+                    "is_followup": bool(r.get("is_followup")),
+                    "parent_send_id": r.get("parent_send_id"),
                 }
                 for r in history
             ],
@@ -903,6 +907,7 @@ async def api_sends(request):
 
     items = [
         {
+            "id": r.get("id"),
             "to_email": r["to_email"],
             "company": r["company"],
             "subject": r["subject"],
@@ -913,6 +918,9 @@ async def api_sends(request):
             "first_opened_at": r.get("first_opened_at"),
             "last_opened_at": r.get("last_opened_at"),
             "link_name": r.get("link_name"),
+            "thread_id": r.get("thread_id"),
+            "is_followup": bool(r.get("is_followup")),
+            "parent_send_id": r.get("parent_send_id"),
         }
         for r in history
     ]
