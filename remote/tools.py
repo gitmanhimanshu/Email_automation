@@ -11,7 +11,7 @@ import secrets
 
 from fastmcp import Context
 
-from . import attachments, config, crawler, gmail, signals, storage, verify
+from . import attachments, config, crawler, gmail, jobs, signals, storage, verify
 from .app import mcp
 from .identity import current_user
 from .models import Application, Candidate
@@ -1258,3 +1258,64 @@ async def load_recipients_from_sheet(
         "already_contacted_count": already_count,
         "recipients": recipients,
     }
+
+
+@mcp.tool
+async def search_jobs(
+    query: str = "",
+    location: str | None = None,
+    remote_only: bool = False,
+    sources: list[str] | None = None,
+    has_email_only: bool = False,
+    limit: int = 20,
+    ctx: Context | None = None,
+) -> dict:
+    """Built-in free job search across Remotive, Arbeitnow, Remote OK, and HN Who is Hiring.
+
+    Use this when the user asks to find open roles (e.g. 'find remote Python
+    backend jobs' or 'search AI engineer openings') without needing external
+    job plugins. Uses TTL-cached public JSON APIs with graceful fallback.
+
+    Pass `has_email_only=True` to focus on postings that already include a
+    direct published HR/founder email (especially common on Hacker News Who is
+    Hiring). Otherwise, use `company_domain` or `apply_url` from each result
+    with `find_company_emails` or `scrape_careers_page` to locate the real
+    hiring address, verify it, show the draft to the user, and send via
+    `send_application` (always passing `company` and `source_url`).
+    """
+    _, identity = await current_user()
+    sub = identity["sub"]
+    storage.upsert_user(sub, identity["email"], identity.get("name"))
+
+    async def _on_progress(done, total, msg):
+        await _report(ctx, done, total, msg)
+
+    result = await jobs.search_jobs(
+        query=query,
+        location=location,
+        remote_only=remote_only,
+        sources=sources,
+        has_email_only=has_email_only,
+        limit=limit,
+        on_progress=_on_progress,
+    )
+    if not result.get("success"):
+        return result
+
+    all_addrs = [
+        addr
+        for job in result.get("jobs") or []
+        for addr in (job.get("emails") or [])
+    ]
+    contacted = storage.already_contacted(sub, all_addrs) if all_addrs else set()
+    for job in result.get("jobs") or []:
+        job_emails = job.get("emails") or []
+        job["contacted_emails"] = [e for e in job_emails if e.lower() in contacted]
+        job["new_emails"] = [e for e in job_emails if e.lower() not in contacted]
+
+    result["next_step_hint"] = (
+        "For jobs with `new_emails`, verify or draft directly and cite `source_url` + `company`. "
+        "For jobs without a direct email, call `find_company_emails(company_domain)` or "
+        "`scrape_careers_page(apply_url)`. Always credit the job board source when summarizing."
+    )
+    return result
