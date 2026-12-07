@@ -8,8 +8,10 @@ import asyncio
 import csv
 import html
 import ipaddress
+import json
 import re
 import socket
+import time
 from html.parser import HTMLParser
 from io import StringIO
 from urllib.parse import unquote, urljoin, urlparse
@@ -93,13 +95,34 @@ _CAREER_PATH_CANDIDATES = (
     "/about",
     "/about-us",
     "/team",
+    "/people",
     "/join-us",
+    "/hiring",
+    "/work-with-us",
+    "/company",
+    "/leadership",
+    "/privacy",
+    "/imprint",
 )
 
 _INTERESTING_LINK_RE = re.compile(
-    r"(career|job|hiring|join|recruit|talent|contact|about|team|people)",
+    r"(career|job|hiring|join|recruit|talent|contact|about|team|people|leader|founder|work-with-us|privacy|imprint)",
     re.IGNORECASE,
 )
+
+_CF_EMAIL_RE = re.compile(r"/cdn-cgi/l/email-protection#([0-9a-fA-F]{4,})")
+
+
+def _decode_cfemail(hex_str: str) -> str | None:
+    """Decode Cloudflare's hex-XOR email obfuscation (data-cfemail / #hex)."""
+    try:
+        raw = bytes.fromhex((hex_str or "").strip())
+        if len(raw) < 2:
+            return None
+        key = raw[0]
+        return "".join(chr(b ^ key) for b in raw[1:])
+    except Exception:
+        return None
 
 # Google Sheets parsing constants (self-contained for remote/ Docker builds)
 FIELD_ALIASES = {
@@ -245,10 +268,12 @@ class _PageParser(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.base_url = base_url
         self._skip_depth = 0
+        self._in_json_script = False
         self._in_title = False
         self.title_parts = []
         self.meta_description = ""
         self.text_parts = []
+        self.script_parts = []
         self.mailto_emails = []
         self.links = []
         self._current_href = None
@@ -257,6 +282,21 @@ class _PageParser(HTMLParser):
     def handle_starttag(self, tag, attrs):
         tag = tag.lower()
         attr_map = {k.lower(): (v or "") for k, v in attrs}
+
+        # Decode Cloudflare protected emails even inside child spans
+        cf_hex = attr_map.get("data-cfemail", "").strip()
+        if cf_hex:
+            decoded = _decode_cfemail(cf_hex)
+            if decoded and "@" in decoded:
+                self.mailto_emails.append(decoded)
+
+        if tag == "script":
+            stype = attr_map.get("type", "").lower()
+            sid = attr_map.get("id", "").lower()
+            if "ld+json" in stype or "json" in stype or sid == "__next_data__":
+                self._in_json_script = True
+            self._skip_depth += 1
+            return
 
         if tag in self._SKIP_TAGS:
             self._skip_depth += 1
@@ -277,11 +317,17 @@ class _PageParser(HTMLParser):
                 addr = unquote(href[7:].split("?", 1)[0]).strip()
                 if addr:
                     self.mailto_emails.append(addr)
-            elif href and not href.startswith(("#", "javascript:", "tel:")):
-                self._current_href = urljoin(self.base_url, href)
-                self._current_link_text = []
+            else:
+                cf_match = _CF_EMAIL_RE.search(href)
+                if cf_match:
+                    decoded = _decode_cfemail(cf_match.group(1))
+                    if decoded and "@" in decoded:
+                        self.mailto_emails.append(decoded)
+                if href and not href.startswith(("#", "javascript:", "tel:")):
+                    self._current_href = urljoin(self.base_url, href)
+                    self._current_link_text = []
 
-        for attr_key in ("data-email", "aria-label", "title"):
+        for attr_key in ("data-email", "aria-label", "title", "content"):
             val = attr_map.get(attr_key, "")
             if "@" in val:
                 self.text_parts.append(f" {val} ")
@@ -292,6 +338,8 @@ class _PageParser(HTMLParser):
     def handle_endtag(self, tag):
         tag = tag.lower()
         if tag in self._SKIP_TAGS:
+            if tag == "script":
+                self._in_json_script = False
             if self._skip_depth > 0:
                 self._skip_depth -= 1
             return
@@ -308,6 +356,10 @@ class _PageParser(HTMLParser):
             self.text_parts.append("\n")
 
     def handle_data(self, data):
+        if self._in_json_script:
+            if "@" in data:
+                self.script_parts.append(data)
+            return
         if self._skip_depth > 0:
             return
         if self._in_title:
@@ -457,19 +509,19 @@ def _extract_ats_links(links):
 
 
 async def _try_ats_jobs(url, client=None):
-    """Fetch structured open roles if the URL points to a public Greenhouse or Lever board."""
+    """Fetch structured open roles & published contact emails from Greenhouse, Lever, or Ashby."""
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
     parts = [p for p in parsed.path.split("/") if p]
 
     if host in ("boards.greenhouse.io", "job-boards.greenhouse.io") and parts:
         board = parts[0]
-        api_url = f"https://boards-api.greenhouse.io/v1/boards/{board}/jobs"
+        api_url = f"https://boards-api.greenhouse.io/v1/boards/{board}/jobs?content=true"
         text, _, status, _, err = await _safe_fetch(api_url, accept="application/json", client=client)
         if not err and status == 200 and text:
             try:
-                import json
                 data = json.loads(text)
+                raw_jobs = data.get("jobs") or []
                 jobs = [
                     {
                         "title": j.get("title"),
@@ -477,9 +529,11 @@ async def _try_ats_jobs(url, client=None):
                         "url": j.get("absolute_url"),
                         "updated_at": j.get("updated_at"),
                     }
-                    for j in (data.get("jobs") or [])[:40]
+                    for j in raw_jobs[:40]
                 ]
-                return {"provider": "greenhouse", "board": board, "jobs": jobs}
+                blob = "\n".join((j.get("content") or "") for j in raw_jobs[:25])
+                ats_emails = extract_emails_from_text(blob)
+                return {"provider": "greenhouse", "board": board, "jobs": jobs, "emails": ats_emails}
             except Exception:
                 pass
 
@@ -489,7 +543,6 @@ async def _try_ats_jobs(url, client=None):
         text, _, status, _, err = await _safe_fetch(api_url, accept="application/json", client=client)
         if not err and status == 200 and text:
             try:
-                import json
                 data = json.loads(text)
                 if isinstance(data, list):
                     jobs = [
@@ -501,7 +554,35 @@ async def _try_ats_jobs(url, client=None):
                         }
                         for j in data[:40]
                     ]
-                    return {"provider": "lever", "board": company, "jobs": jobs}
+                    blob = "\n".join(
+                        (j.get("descriptionPlain") or j.get("description") or "")
+                        for j in data[:25]
+                    )
+                    ats_emails = extract_emails_from_text(blob)
+                    return {"provider": "lever", "board": company, "jobs": jobs, "emails": ats_emails}
+            except Exception:
+                pass
+
+    if host == "jobs.ashbyhq.com" and parts:
+        board = parts[0]
+        api_url = f"https://api.ashbyhq.com/posting-api/job-board/{board}"
+        text, _, status, _, err = await _safe_fetch(api_url, accept="application/json", client=client)
+        if not err and status == 200 and text:
+            try:
+                data = json.loads(text)
+                raw_jobs = data.get("jobs") or []
+                jobs = [
+                    {
+                        "title": j.get("title"),
+                        "location": j.get("location"),
+                        "team": j.get("department") or j.get("team"),
+                        "url": j.get("jobUrl") or j.get("applyUrl"),
+                    }
+                    for j in raw_jobs[:40]
+                ]
+                blob = "\n".join((j.get("descriptionPlain") or j.get("descriptionHtml") or "") for j in raw_jobs[:25])
+                ats_emails = extract_emails_from_text(blob)
+                return {"provider": "ashby", "board": board, "jobs": jobs, "emails": ats_emails}
             except Exception:
                 pass
 
@@ -548,16 +629,27 @@ async def scrape_page(url, max_chars=8000, client=None, on_progress=None):
         title = parser.title()
         description = parser.meta_description
         clean_text = parser.cleaned_text()
+        script_text = "\n".join(parser.script_parts)
         mailto_list = parser.mailto_emails
         ats_links, career_links = _extract_ats_links(parser.links)
     else:
         title = ""
         description = ""
         clean_text = body or ""
+        script_text = ""
         mailto_list = []
         ats_links, career_links = [], []
 
-    raw_emails = extract_emails_from_text(clean_text, mailto_list=mailto_list)
+    raw_emails = extract_emails_from_text(
+        f"{clean_text}\n{script_text}" if script_text else clean_text,
+        mailto_list=mailto_list,
+    )
+    if ats_data and ats_data.get("emails"):
+        seen_raw = {e["email"] for e in raw_emails}
+        for ae in ats_data["emails"]:
+            if ae["email"] not in seen_raw:
+                seen_raw.add(ae["email"])
+                raw_emails.append(ae)
     host = urlparse(final_url).hostname
     if on_progress:
         await on_progress(2, 3, f"Verifying {len(raw_emails)} discovered email(s)...")
@@ -611,19 +703,42 @@ def _normalize_domain_or_url(value):
     return f"https://{host}", host, None
 
 
-async def find_company_contacts(domain_or_url, max_pages=6, on_progress=None):
-    """Crawl a company's homepage, /careers, /jobs, /contact, /about pages for emails & ATS links."""
+async def _sitemap_career_urls(base_url, base_root, seen_urls, client, limit=6):
+    """Discover deep career/contact/privacy URLs from /sitemap.xml when homepage lacks them."""
+    text, _, status, _, err = await _safe_fetch(
+        f"{base_url}/sitemap.xml",
+        accept="application/xml,text/xml,*/*",
+        client=client,
+    )
+    if err or status >= 400 or not text:
+        return []
+    urls = []
+    for loc in re.findall(r"<loc>\s*([^<\s]+)\s*</loc>", text, re.IGNORECASE):
+        u = loc.strip().rstrip("/")
+        u_host = (urlparse(u).hostname or "").lower()
+        if not (u_host == base_root or u_host.endswith("." + base_root)):
+            continue
+        if u in seen_urls or not _INTERESTING_LINK_RE.search(u):
+            continue
+        seen_urls.add(u)
+        urls.append(u)
+        if len(urls) >= limit:
+            break
+    return urls
+
+
+async def find_company_contacts(domain_or_url, max_pages=8, deep=True, on_progress=None):
+    """Deep-crawl a company's domain (homepage, 2-hop career/team/contact pages, ATS boards, sitemap)."""
     base_url, host, err = _normalize_domain_or_url(domain_or_url)
     if err:
         return {"success": False, "needs": "company_domain", "error": err}
 
-    max_pages = max(1, min(10, max_pages))
+    max_pages = max(1, min(15, max_pages))
 
     async with httpx.AsyncClient(timeout=_FETCH_TIMEOUT, follow_redirects=False) as client:
         if on_progress:
             await on_progress(0, max_pages, f"Checking {host} homepage...")
 
-        # Fetch homepage first so we discover custom career/contact paths (e.g. /work-with-us)
         home = await scrape_page(base_url, max_chars=4000, client=client)
         if not home.get("success") and not host.startswith("www."):
             www_url = base_url.replace(f"://{host}", f"://www.{host}", 1)
@@ -635,8 +750,18 @@ async def find_company_contacts(domain_or_url, max_pages=6, on_progress=None):
         pages_checked = []
         all_emails = {}  # email -> entry
         ats_links = {}   # url -> entry
+        wave2_candidates = []
 
-        def _absorb(page):
+        base_root = host.removeprefix("www.")
+        actual_base = base_url
+        if home.get("final_url"):
+            p = urlparse(home["final_url"])
+            if p.scheme and p.netloc:
+                actual_base = f"{p.scheme}://{p.netloc}".rstrip("/")
+
+        seen_urls = {base_url.rstrip("/"), actual_base.rstrip("/"), (home.get("final_url") or base_url).rstrip("/")}
+
+        def _absorb(page, collect_second_hop=False):
             if not page.get("success"):
                 return
             pages_checked.append({"url": page["final_url"], "title": page.get("title"), "emails_found": len(page.get("emails") or [])})
@@ -646,20 +771,17 @@ async def find_company_contacts(domain_or_url, max_pages=6, on_progress=None):
                     all_emails[addr] = e
             for a in page.get("ats_links") or []:
                 ats_links[a["url"]] = a
+            if collect_second_hop:
+                for cl in page.get("career_links") or []:
+                    u = cl["url"].rstrip("/")
+                    u_host = (urlparse(u).hostname or "").lower()
+                    if (u_host == base_root or u_host.endswith("." + base_root)) and u not in seen_urls:
+                        seen_urls.add(u)
+                        wave2_candidates.append(u)
 
-        _absorb(home)
-
-        actual_base = base_url
-        if home.get("final_url"):
-            p = urlparse(home["final_url"])
-            if p.scheme and p.netloc:
-                actual_base = f"{p.scheme}://{p.netloc}".rstrip("/")
+        _absorb(home, collect_second_hop=False)
 
         candidate_urls = []
-        seen_urls = {base_url.rstrip("/"), actual_base.rstrip("/"), (home.get("final_url") or base_url).rstrip("/")}
-
-        # Prioritize discovered same-host career/contact links first
-        base_root = host.removeprefix("www.")
         for cl in home.get("career_links") or []:
             u = cl["url"].rstrip("/")
             u_host = (urlparse(u).hostname or "").lower()
@@ -675,30 +797,66 @@ async def find_company_contacts(domain_or_url, max_pages=6, on_progress=None):
                 seen_urls.add(u)
                 candidate_urls.append(u)
 
-        to_fetch = candidate_urls[: max(0, max_pages - 1)]
-        total_steps = 1 + len(to_fetch)
+        remaining_budget = max(0, max_pages - 1)
+        wave1_budget = min(len(candidate_urls), remaining_budget if not deep else max(1, (remaining_budget * 2) // 3))
+        to_fetch = candidate_urls[:wave1_budget]
+        total_steps = max(1, 1 + remaining_budget)
         if on_progress:
             await on_progress(1, total_steps, f"Crawling {len(to_fetch)} career/contact pages on {host}...")
 
-        if to_fetch:
-            sem = asyncio.Semaphore(5)
-            completed = 1
+        sem = asyncio.Semaphore(5)
+        completed = 1
 
+        async def _fetch_batch(urls, collect_hop=False):
+            nonlocal completed
+            if not urls:
+                return
             async def _limited(target):
                 nonlocal completed
-                res = None
                 async with sem:
                     res = await scrape_page(target, max_chars=2500, client=client)
                 completed += 1
                 if on_progress:
                     path = urlparse(target).path or "/"
-                    await on_progress(completed, total_steps, f"Checked {host}{path}")
+                    await on_progress(min(completed, total_steps), total_steps, f"Checked {host}{path}")
                 return res
-
-            results = await asyncio.gather(*(_limited(u) for u in to_fetch), return_exceptions=True)
+            results = await asyncio.gather(*(_limited(u) for u in urls), return_exceptions=True)
             for res in results:
                 if isinstance(res, dict):
-                    _absorb(res)
+                    _absorb(res, collect_second_hop=collect_hop)
+
+        await _fetch_batch(to_fetch, collect_hop=deep)
+        used_budget = 1 + len(to_fetch)
+
+        # Wave 2 (Deep): 2nd-hop discovered links + ATS boards + sitemap fallback
+        if deep and used_budget < max_pages:
+            deep_targets = []
+            # Prioritize ATS job boards linked from career pages (Greenhouse / Lever / Ashby)
+            for a_url in list(ats_links.keys())[:2]:
+                if a_url not in seen_urls:
+                    seen_urls.add(a_url)
+                    deep_targets.append(a_url)
+            deep_targets.extend(wave2_candidates)
+
+            if not all_emails and len(deep_targets) < (max_pages - used_budget):
+                sitemap_urls = await _sitemap_career_urls(actual_base, base_root, seen_urls, client)
+                deep_targets.extend(sitemap_urls)
+
+            # Top up with remaining wave1 candidates if still budget left
+            for u in candidate_urls[wave1_budget:]:
+                if len(deep_targets) >= (max_pages - used_budget):
+                    break
+                deep_targets.append(u)
+
+            wave2_fetch = deep_targets[: max(0, max_pages - used_budget)]
+            if wave2_fetch:
+                if on_progress:
+                    await on_progress(
+                        min(completed, total_steps),
+                        total_steps,
+                        f"Deep-crawling {len(wave2_fetch)} sub-pages & ATS links on {host}...",
+                    )
+                await _fetch_batch(wave2_fetch, collect_hop=False)
 
     if not pages_checked:
         return {
@@ -724,6 +882,65 @@ async def find_company_contacts(domain_or_url, max_pages=6, on_progress=None):
         "emails": ranked,
         "ats_links": list(ats_links.values()),
     }
+
+
+async def crawl_companies_batch(
+    domains_or_urls,
+    max_pages_per_company=8,
+    max_concurrency=4,
+    time_budget_s=60.0,
+    on_progress=None,
+):
+    """Deep-crawl multiple company domains concurrently with a wall-clock budget."""
+    targets = []
+    seen = set()
+    unresolved = []
+
+    for item in domains_or_urls:
+        base_url, host, err = _normalize_domain_or_url(item)
+        if err or not host:
+            unresolved.append({"input": item, "error": err or "Invalid company domain"})
+            continue
+        root = host.removeprefix("www.")
+        if root in seen:
+            continue
+        seen.add(root)
+        targets.append((item, base_url, host))
+
+    sem = asyncio.Semaphore(max(1, max_concurrency))
+    started = time.monotonic()
+    total = len(targets)
+    done = 0
+    company_results = []
+
+    async def _crawl_one(orig_input, url, host):
+        nonlocal done
+        if time.monotonic() - started >= time_budget_s:
+            return {"domain": host, "input": orig_input, "success": False, "error": "Time budget reached"}
+        async with sem:
+            if time.monotonic() - started >= time_budget_s:
+                return {"domain": host, "input": orig_input, "success": False, "error": "Time budget reached"}
+            res = await find_company_contacts(url, max_pages=max_pages_per_company, deep=True)
+        done += 1
+        if on_progress:
+            await on_progress(
+                done,
+                max(1, total),
+                f"Crawled {host} ({done}/{total}) — {len(res.get('emails') or [])} email(s)",
+            )
+        res["input"] = orig_input
+        return res
+
+    if targets:
+        gathered = await asyncio.gather(
+            *(_crawl_one(orig, u, h) for orig, u, h in targets),
+            return_exceptions=True,
+        )
+        for item in gathered:
+            if isinstance(item, dict):
+                company_results.append(item)
+
+    return company_results, unresolved
 
 
 def _normalize_header(header):

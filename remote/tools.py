@@ -8,6 +8,7 @@ import asyncio
 import json
 import re
 import secrets
+import time
 
 from fastmcp import Context
 
@@ -125,27 +126,58 @@ async def get_my_profile() -> dict:
 
 
 @mcp.tool
-async def set_profile_info(details: dict) -> dict:
-    """Save or update candidate/user profile details as key-value pairs.
+async def set_profile_info(
+    city: str | None = None,
+    expected_ctc: str | None = None,
+    current_ctc: str | None = None,
+    notice_period: str | None = None,
+    experience: str | None = None,
+    phone: str | None = None,
+    preferred_location: str | None = None,
+    skills: str | None = None,
+    custom_fields_json: str | None = None,
+) -> dict:
+    """Save or update candidate/user profile details for email personalization.
 
-    Use this to store details like city, expected_ctc, current_ctc,
-    notice_period, experience, phone, skills, preferred_location, or any
-    custom key-value pairs that help personalize outreach emails and applications.
-
-    Args:
-        details: A key-value dictionary of profile fields, e.g.
-                 {"city": "Bangalore", "expected_ctc": "25 LPA", "notice_period": "30 days"}
+    Store structured fields like city, expected_ctc, current_ctc, notice_period,
+    experience, phone, preferred_location, skills, or pass custom_fields_json
+    as a JSON object string (e.g. '{"portfolio": "https://..."}').
     """
-    if not isinstance(details, dict):
-        return {"success": False, "error": "details must be a JSON object / key-value dictionary"}
+    updates: dict[str, str] = {}
+    for key, val in (
+        ("city", city),
+        ("expected_ctc", expected_ctc),
+        ("current_ctc", current_ctc),
+        ("notice_period", notice_period),
+        ("experience", experience),
+        ("phone", phone),
+        ("preferred_location", preferred_location),
+        ("skills", skills),
+    ):
+        if val is not None and val.strip():
+            updates[key] = val.strip()
+
+    if custom_fields_json is not None and custom_fields_json.strip():
+        try:
+            parsed = json.loads(custom_fields_json)
+            if not isinstance(parsed, dict):
+                return {"success": False, "error": "custom_fields_json must decode to a JSON object."}
+            for k, v in parsed.items():
+                if v is not None:
+                    updates[str(k)] = v
+        except json.JSONDecodeError as exc:
+            return {"success": False, "error": f"Invalid JSON in custom_fields_json: {exc}"}
+
+    if not updates:
+        return {"success": False, "error": "Provide at least one profile field to update."}
 
     _, identity = await current_user()
     sub = identity["sub"]
     storage.upsert_user(sub, identity["email"], identity.get("name"))
-    updated = storage.set_user_metadata(sub, details, merge=True)
+    updated = storage.set_user_metadata(sub, updates, merge=True)
     return {
         "success": True,
-        "message": f"Updated profile details ({', '.join(details.keys())})",
+        "message": f"Updated profile details ({', '.join(updates.keys())})",
         "metadata": updated,
     }
 
@@ -155,12 +187,12 @@ async def update_profile(
     linkedin_url: str | None = None,
     github_url: str | None = None,
     reason_for_job_change: str | None = None,
-    extra_data: dict | None = None,
+    extra_data_json: str | None = None,
 ) -> dict:
     """Update profile details: LinkedIn URL, GitHub URL, reason for job change, or extra data.
 
     Call this when the user shares their LinkedIn profile, GitHub link, reason for switching jobs,
-    or additional metadata/preferences to include in their outreach context.
+    or additional preferences (as JSON string or plain text in `extra_data_json`) for outreach context.
     """
     _, identity = await current_user()
     sub = identity["sub"]
@@ -182,8 +214,15 @@ async def update_profile(
     if reason_for_job_change is not None:
         to_update["reason_for_job_change"] = reason_for_job_change.strip() or None
 
-    if extra_data is not None:
-        to_update["extra_data"] = extra_data
+    if extra_data_json is not None:
+        raw_extra = extra_data_json.strip()
+        if not raw_extra:
+            to_update["extra_data"] = None
+        else:
+            try:
+                to_update["extra_data"] = json.loads(raw_extra)
+            except json.JSONDecodeError:
+                to_update["extra_data"] = {"notes": raw_extra}
 
     if to_update:
         storage.update_user_profile(sub, **to_update)
@@ -573,7 +612,8 @@ async def _send_one(
                 final_body = append_link(body, wrapped_link, role)
                 attachment_warning += "; fallback: resume link included in email body instead"
 
-    result = gmail.send(
+    result = await asyncio.to_thread(
+        gmail.send,
         access_token,
         to,
         subject,
@@ -835,8 +875,23 @@ async def send_applications(
     pause = config.DEFAULT_DELAY_SECONDS if delay_seconds is None else max(0, delay_seconds)
     sent, skipped = [], []
     pdf_cache = {}
+    batch_start = time.monotonic()
+    batch_budget_s = 70.0  # Stay safely below Cloudflare's 100s HTTP timeout
 
     for idx, application in enumerate(applications):
+        if sent and (time.monotonic() - batch_start) >= batch_budget_s:
+            for remaining_app in applications[idx:]:
+                skipped.append(
+                    {
+                        "to": remaining_app.to,
+                        "reason": (
+                            "Paused cleanly to avoid HTTP proxy timeout (100s); "
+                            "call send_applications again for remaining recipients."
+                        ),
+                    }
+                )
+            break
+
         if config.VERIFY_HR_EMAILS:
             check = verdict.get(application.to, {})
             if not check.get("ok"):
@@ -1148,23 +1203,22 @@ async def scrape_careers_page(
 @mcp.tool
 async def find_company_emails(
     company_domain: str = "",
-    max_pages: int = 6,
+    max_pages: int = 8,
     ctx: Context | None = None,
 ) -> dict:
-    """Built-in free email finder: crawl a company's domain for HR/hiring contacts.
+    """Built-in deep email finder: crawl a company's domain for HR/hiring contacts.
 
     Pass the company's domain or homepage URL (e.g. 'razorpay.com' or
     'https://acme.ai'). If the user did not give you a company name or domain,
     ask them which company they want to target before calling this — or if you
     only know the company name, find its official domain first.
 
-    Setu crawls the homepage plus `/careers`, `/jobs`, `/contact`, `/about`,
-    `/team` and any career links discovered on the site in parallel using a
-    shared HTTP connection — no external scraping plugin needed.
+    Performs a 2-hop deep crawl across homepage, `/careers`, `/jobs`,
+    `/contact`, `/about`, `/team`, sub-links, Cloudflare-protected emails,
+    JSON-LD scripts, linked Greenhouse/Lever/Ashby boards, and `/sitemap.xml`.
 
     Returns ranked email addresses with exact `source_url` citations, MX
-    verification status, `already_contacted` flags, and any Greenhouse/Lever/
-    Ashby ATS links found.
+    verification status, `already_contacted` flags, and any ATS links found.
     """
     _, identity = await current_user()
     sub = identity["sub"]
@@ -1174,7 +1228,7 @@ async def find_company_emails(
         await _report(ctx, done, total, msg)
 
     result = await crawler.find_company_contacts(
-        company_domain, max_pages=max_pages, on_progress=_on_progress
+        company_domain, max_pages=max_pages, deep=True, on_progress=_on_progress
     )
     if result.get("success") and result.get("emails"):
         _annotate_contacted(sub, result["emails"])
@@ -1185,6 +1239,258 @@ async def find_company_emails(
             f"Found {len(result['emails'])} email(s) across {len(result.get('pages_checked') or [])} page(s) on {result.get('domain')}.",
         )
     return result
+
+
+_AGGREGATOR_DOMAINS = {
+    "remotive.com", "arbeitnow.com", "remoteok.com", "news.ycombinator.com",
+    "linkedin.com", "indeed.com", "naukri.com", "glassdoor.com",
+}
+
+
+@mcp.tool
+async def find_multiple_company_emails(
+    companies: list[str] | None = None,
+    auto_discover_query: str = "",
+    min_emails: int = 5,
+    max_pages_per_company: int = 8,
+    max_companies: int = 12,
+    include_already_contacted: bool = False,
+    ctx: Context | None = None,
+) -> dict:
+    """Deep-crawl multiple companies in a loop until at least `min_emails` (default 5) verified HR/hiring emails are found.
+
+    Use this instead of calling `find_company_emails` one-by-one when targeting
+    multiple companies OR when you need at least 5 verified, uncontacted emails
+    in one turn (especially useful for ChatGPT/Claude outreach batches).
+
+    - Pass `companies` (list of domains/URLs like `["razorpay.com", "posthog.com"]`).
+    - Pass `auto_discover_query` (e.g. `"Python backend"` or `"Frontend React"`)
+      so if the supplied domains yield fewer than `min_emails` contacts, Setu
+      automatically loops through companies from live job boards (`search_jobs`)
+      and deep-crawls them wave by wave until at least `min_emails` verified,
+      not-yet-contacted emails are gathered (staying within safe HTTP timeouts).
+    """
+    _, identity = await current_user()
+    sub = identity["sub"]
+    storage.upsert_user(sub, identity["email"], identity.get("name"))
+
+    target_min = max(1, min(30, min_emails))
+    max_comp = max(1, min(20, max_companies))
+    started = time.monotonic()
+    budget_s = 62.0
+
+    crawled_domains: set[str] = set()
+    company_reports: list[dict] = []
+    unresolved: list[dict] = []
+    collected: dict[str, dict] = {}
+    domain_job_meta: dict[str, dict] = {}
+
+    async def _on_progress(done, total, msg):
+        await _report(ctx, done, total, msg)
+
+    def _usable_count() -> int:
+        return sum(
+            1
+            for e in collected.values()
+            if e.get("mx_ok") and (include_already_contacted or not e.get("already_contacted"))
+        )
+
+    def _ingest_entries(entries, company_name=None, domain=None, job_title=None):
+        if not entries:
+            return
+        _annotate_contacted(sub, entries)
+        for raw in entries:
+            addr = (raw.get("email") or "").strip().lower()
+            if not addr:
+                continue
+            prev = collected.get(addr)
+            candidate = {
+                "email": addr,
+                "company": company_name or raw.get("company") or domain,
+                "domain": domain or addr.rsplit("@", 1)[1],
+                "category": raw.get("category") or "other",
+                "from_mailto": bool(raw.get("from_mailto")),
+                "same_domain": bool(raw.get("same_domain")),
+                "mx_ok": bool(raw.get("mx_ok")),
+                "mx_detail": raw.get("mx_detail") or "",
+                "already_contacted": bool(raw.get("already_contacted")),
+                "source_url": raw.get("source_url"),
+                "job_title": job_title or raw.get("job_title"),
+            }
+            if prev is None or (candidate["mx_ok"] and not prev["mx_ok"]) or (
+                candidate["from_mailto"] and not prev["from_mailto"]
+            ):
+                collected[addr] = candidate
+
+    def _record_company_results(results):
+        for res in results:
+            dom = (res.get("domain") or "").lower()
+            if dom:
+                crawled_domains.add(dom.removeprefix("www."))
+            meta = domain_job_meta.get(dom.removeprefix("www."), {})
+            emails = res.get("emails") or []
+            _ingest_entries(
+                emails,
+                company_name=meta.get("company") or res.get("input") or dom,
+                domain=dom,
+                job_title=meta.get("title"),
+            )
+            company_reports.append(
+                {
+                    "domain": dom or res.get("input"),
+                    "success": bool(res.get("success")),
+                    "pages_checked": len(res.get("pages_checked") or []),
+                    "emails_found": len(emails),
+                    "ats_links_count": len(res.get("ats_links") or []),
+                    **({"error": res["error"]} if not res.get("success") and res.get("error") else {}),
+                }
+            )
+
+    # Wave 0: Crawl explicitly requested companies concurrently
+    if companies:
+        await _report(
+            ctx,
+            0,
+            min(len(companies), max_comp),
+            f"Deep-crawling {min(len(companies), max_comp)} company site(s)...",
+        )
+        batch_res, bad_inputs = await crawler.crawl_companies_batch(
+            companies[:max_comp],
+            max_pages_per_company=max_pages_per_company,
+            max_concurrency=4,
+            time_budget_s=max(10.0, budget_s - (time.monotonic() - started)),
+            on_progress=_on_progress,
+        )
+        unresolved.extend(bad_inputs)
+        _record_company_results(batch_res)
+
+    # Auto-discovery loop if target `min_emails` is not yet met
+    query_clean = (auto_discover_query or "").strip()
+    should_expand = _usable_count() < target_min and (query_clean or not companies)
+    if should_expand and len(crawled_domains) < max_comp and (time.monotonic() - started) < budget_s:
+        await _report(
+            ctx,
+            _usable_count(),
+            target_min,
+            f"Collected {_usable_count()}/{target_min} emails. Discovering more companies via job boards...",
+        )
+        job_data = await jobs.search_jobs(query=query_clean, limit=40)
+        job_list = job_data.get("jobs") or []
+
+        # First absorb any direct verified emails embedded in job postings
+        direct_candidates = []
+        extra_domains = []
+        seen_extra = set(crawled_domains)
+
+        for job in job_list:
+            comp_name = job.get("company")
+            comp_dom = (job.get("company_domain") or "").strip().lower().removeprefix("www.")
+            if comp_dom and comp_dom not in _AGGREGATOR_DOMAINS:
+                domain_job_meta.setdefault(comp_dom, {"company": comp_name, "title": job.get("title")})
+            for addr in job.get("emails") or []:
+                direct_candidates.append(
+                    {
+                        "email": addr,
+                        "company": comp_name,
+                        "domain": comp_dom or addr.rsplit("@", 1)[1],
+                        "source_url": job.get("source_url") or job.get("apply_url"),
+                        "job_title": job.get("title"),
+                    }
+                )
+            if comp_dom and comp_dom not in seen_extra and comp_dom not in _AGGREGATOR_DOMAINS:
+                seen_extra.add(comp_dom)
+                extra_domains.append(comp_dom)
+
+        if direct_candidates:
+            unique_doms = {c["email"].rsplit("@", 1)[1].lower() for c in direct_candidates if "@" in c["email"]}
+            mx_map = await asyncio.to_thread(
+                lambda: {d: verify.domain_accepts_mail(d) for d in unique_doms}
+            )
+            for dc in direct_candidates:
+                dom = dc["email"].rsplit("@", 1)[1].lower()
+                ok, detail = mx_map.get(dom, (False, "unverified"))
+                dc["mx_ok"] = ok
+                dc["mx_detail"] = detail
+                dc["category"] = "hiring"
+                dc["same_domain"] = dom == (dc.get("domain") or "").lower()
+            _ingest_entries(direct_candidates)
+
+        # Crawl discovered company domains in waves of 4 until min_emails or budget reached
+        wave_size = 4
+        idx = 0
+        while (
+            _usable_count() < target_min
+            and idx < len(extra_domains)
+            and len(crawled_domains) < max_comp
+            and (time.monotonic() - started) < budget_s
+        ):
+            slots_left = max_comp - len(crawled_domains)
+            wave = extra_domains[idx : idx + min(wave_size, slots_left)]
+            idx += len(wave)
+            if not wave:
+                break
+            await _report(
+                ctx,
+                _usable_count(),
+                target_min,
+                f"Looping batch crawl ({len(wave)} companies) — {_usable_count()}/{target_min} emails found so far...",
+            )
+            batch_res, _ = await crawler.crawl_companies_batch(
+                wave,
+                max_pages_per_company=max_pages_per_company,
+                max_concurrency=4,
+                time_budget_s=max(8.0, budget_s - (time.monotonic() - started)),
+                on_progress=_on_progress,
+            )
+            _record_company_results(batch_res)
+
+    cat_rank = {"hiring": 0, "contact": 1, "other": 2}
+    all_found = sorted(
+        collected.values(),
+        key=lambda e: (
+            1 if e.get("already_contacted") else 0,
+            0 if e.get("mx_ok") else 1,
+            cat_rank.get(e.get("category"), 2),
+            0 if e.get("from_mailto") else 1,
+            e["email"],
+        ),
+    )
+    usable_list = [
+        e for e in all_found if e.get("mx_ok") and (include_already_contacted or not e.get("already_contacted"))
+    ]
+    target_met = len(usable_list) >= target_min
+
+    await _report(
+        ctx,
+        min(len(usable_list), target_min),
+        target_min,
+        f"Crawl loop complete: {len(usable_list)} verified new email(s) across {len(company_reports)} company site(s).",
+    )
+
+    hint = (
+        f"Collected {len(usable_list)} verified uncontacted email(s) (target {target_min} met). "
+        "Draft tailored emails with each entry's `company` and `source_url` for user review before calling `send_applications`."
+        if target_met
+        else (
+            f"Found {len(usable_list)}/{target_min} verified uncontacted email(s). "
+            "Call `find_multiple_company_emails` again with more company domains OR pass `auto_discover_query='<role>'` "
+            f"so Setu automatically loops through live job boards until at least {target_min} verified emails are gathered."
+        )
+    )
+
+    return {
+        "success": True,
+        "min_emails_target": target_min,
+        "target_met": target_met,
+        "usable_emails_count": len(usable_list),
+        "total_emails_found": len(all_found),
+        "companies_crawled_count": len(company_reports),
+        "companies_crawled": company_reports,
+        "emails": usable_list if not include_already_contacted else all_found,
+        "all_emails": all_found,
+        "unresolved_inputs": unresolved,
+        "next_step_hint": hint,
+    }
 
 
 @mcp.tool

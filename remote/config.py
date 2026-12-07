@@ -125,6 +125,26 @@ ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "")
 # bounce rates start hurting deliverability.
 VERIFY_HR_EMAILS = os.getenv("VERIFY_HR_EMAILS", "false").strip().lower() == "true"
 
+# Persistent OAuth JWT signing key so tokens survive container restarts and
+# multi-worker deployments instead of failing with invalid_token after sleep.
+def _jwt_signing_key():
+    explicit = os.getenv("JWT_SIGNING_KEY", "").strip()
+    if explicit:
+        return explicit
+    if GOOGLE_CLIENT_SECRET or GOOGLE_CLIENT_ID:
+        import hashlib
+        seed = f"setu-jwt-v1:{GOOGLE_CLIENT_ID}:{GOOGLE_CLIENT_SECRET}"
+        return hashlib.sha256(seed.encode("utf-8")).hexdigest()
+    return None
+
+
+JWT_SIGNING_KEY = _jwt_signing_key()
+
+# Stateless Streamable HTTP avoids 404 "Session not found" errors when Render
+# sleeps/restarts or clients reconnect across cold starts. Set
+# SETU_STATEFUL_MCP=1 only if you explicitly want in-memory stateful sessions.
+STATELESS_HTTP = os.getenv("SETU_STATEFUL_MCP", "0").strip().lower() not in ("1", "true", "yes")
+
 
 def missing_settings():
     missing = []

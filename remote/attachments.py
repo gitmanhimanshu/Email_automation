@@ -9,6 +9,8 @@ from urllib.parse import parse_qs, urlparse
 
 import httpx
 
+from . import config
+
 _DRIVE_ID_RE = re.compile(r"/d/([a-zA-Z0-9_-]+)")
 
 
@@ -86,11 +88,11 @@ async def fetch_pdf(url_or_path: str, user_name: str | None = None) -> tuple[byt
                 target = target.replace("?dl=0", "?dl=1")
             download_urls.append(target)
 
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True, headers=headers) as client:
+        async with httpx.AsyncClient(timeout=8.0, follow_redirects=True, headers=headers) as client:
             for d_url in download_urls:
                 try:
                     res = await client.get(d_url)
-                    if res.status_code == 200 and len(res.content) > 100:
+                    if res.status_code == 200 and 100 < len(res.content) <= config.MAX_FILE_BYTES:
                         content_type = res.headers.get("content-type", "").lower()
                         # Check for PDF magic bytes (%PDF) or application/pdf header
                         if res.content.startswith(b"%PDF") or "application/pdf" in content_type or "octet-stream" in content_type:

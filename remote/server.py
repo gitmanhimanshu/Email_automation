@@ -16,6 +16,8 @@ This module is only the entry point. The pieces:
 
 Run locally:  python -m remote.server
 """
+import inspect
+
 from . import admin, tools, web  # noqa: F401  (importing registers their routes/tools)
 from . import config
 from .app import mcp  # noqa: F401  (re-exported: `from remote.server import mcp` still works)
@@ -29,34 +31,17 @@ def main():
             "See remote/README.md for setup."
         )
 
-    # Temporary patch to log raw MCP incoming requests for debugging
-    import starlette.requests
-    import starlette.responses
-    
-    orig_body = starlette.requests.Request.body
-    async def patched_body(self):
-        b = await orig_body(self)
-        if "mcp" in self.url.path:
-            print(f"===== MCP REQUEST ({self.method} {self.url.path}) =====")
-            try:
-                print(b.decode("utf-8"))
-            except Exception as e:
-                print(f"<Could not decode body: {e}>")
-        return b
-    starlette.requests.Request.body = patched_body
+    run_kwargs = {"transport": "http", "host": config.HOST, "port": config.PORT}
+    try:
+        sig = inspect.signature(mcp.run)
+        if "stateless_http" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        ):
+            run_kwargs["stateless_http"] = config.STATELESS_HTTP
+    except Exception:
+        pass
 
-    orig_response = starlette.responses.Response.__call__
-    async def patched_response(self, scope, receive, send):
-        if scope["type"] == "http" and "mcp" in scope.get("path", ""):
-            print(f"===== MCP RESPONSE ({self.status_code}) =====")
-            try:
-                print(self.body.decode("utf-8"))
-            except Exception:
-                pass
-        return await orig_response(self, scope, receive, send)
-    starlette.responses.Response.__call__ = patched_response
-
-    mcp.run(transport="http", host=config.HOST, port=config.PORT)
+    mcp.run(**run_kwargs)
 
 
 if __name__ == "__main__":

@@ -4,12 +4,14 @@ This module owns the `mcp` instance and nothing else. Tools live in tools.py,
 public HTTP routes in web.py, the admin API in admin.py — they all import
 `mcp` from here and register themselves, so the dependency graph stays a tree.
 """
+import asyncio
+import inspect
 import time
 
 from fastmcp import FastMCP
 from fastmcp.server.auth.providers.google import GoogleProvider
 
-from . import config, storage
+from . import config, oauth_store, storage
 
 storage.init()
 
@@ -46,7 +48,9 @@ class _RecordingGoogleProvider(GoogleProvider):
             if _seen.get(sub, 0) < now:
                 _seen[sub] = now + _SEEN_TTL
                 try:
-                    storage.upsert_user(sub, email, claims.get("name"))
+                    await asyncio.to_thread(
+                        storage.upsert_user, sub, email, claims.get("name")
+                    )
                 except Exception:
                     # Never fail authentication because bookkeeping failed.
                     _seen.pop(sub, None)
@@ -54,14 +58,27 @@ class _RecordingGoogleProvider(GoogleProvider):
         return access
 
 
-auth = _RecordingGoogleProvider(
-    client_id=config.GOOGLE_CLIENT_ID,
-    client_secret=config.GOOGLE_CLIENT_SECRET,
-    base_url=config.BASE_URL,
-    redirect_path=config.REDIRECT_PATH,
-    required_scopes=config.SCOPES,
-    require_authorization_consent=False,
-)
+def _build_auth():
+    kwargs = dict(
+        client_id=config.GOOGLE_CLIENT_ID,
+        client_secret=config.GOOGLE_CLIENT_SECRET,
+        base_url=config.BASE_URL,
+        redirect_path=config.REDIRECT_PATH,
+        required_scopes=config.SCOPES,
+        require_authorization_consent=False,
+    )
+    try:
+        sig = inspect.signature(GoogleProvider.__init__)
+        if "jwt_signing_key" in sig.parameters and config.JWT_SIGNING_KEY:
+            kwargs["jwt_signing_key"] = config.JWT_SIGNING_KEY
+        if "client_storage" in sig.parameters:
+            kwargs["client_storage"] = oauth_store.build_oauth_storage()
+    except Exception:
+        pass
+    return _RecordingGoogleProvider(**kwargs)
+
+
+auth = _build_auth()
 
 # Patch FastMCP double slash bug in expected token audience for CIMD clients (ChatGPT)
 if hasattr(auth, "_cimd_manager") and auth._cimd_manager:
@@ -73,9 +90,16 @@ if hasattr(auth, "_cimd_manager") and auth._cimd_manager:
     auth._cimd_manager.validate_private_key_jwt = _patched_validate
 
 
+_mcp_kwargs = {"auth": auth}
+try:
+    if "stateless_http" in inspect.signature(FastMCP.__init__).parameters:
+        _mcp_kwargs["stateless_http"] = config.STATELESS_HTTP
+except Exception:
+    pass
+
 mcp = FastMCP(
     "Setu",
-    auth=auth,
+    **_mcp_kwargs,
     instructions=(
         "Setu sends email from the signed-in user's own Gmail — not only job "
         "applications. Any email the user asks for is in scope: applications, "
@@ -94,13 +118,18 @@ mcp = FastMCP(
         "invent a URL.\n"
         "3. If the user gave you the recipient's address, use it as given. "
         "Research only when you have to find addresses yourself — Setu has "
-        "built-in free job discovery and crawling tools (`search_jobs`, "
-        "`find_company_emails`, `scrape_careers_page`, `load_recipients_from_sheet`) "
-        "so you can search public job boards (Remotive, Arbeitnow, Remote OK, HN "
-        "Who is Hiring), read company domains, careers pages, Greenhouse/Lever "
-        "boards, and public Google Sheets directly without external plugins. Never construct an address from a naming "
-        "pattern: a wrong address bounces, and bounces damage the user's Gmail "
-        "reputation.\n"
+        "built-in free job discovery and deep crawling tools (`search_jobs`, "
+        "`find_multiple_company_emails`, `find_company_emails`, `scrape_careers_page`, "
+        "`load_recipients_from_sheet`) so you can search public job boards (Remotive, "
+        "Arbeitnow, Remote OK, HN Who is Hiring), deep-crawl multiple company websites "
+        "(careers, team, contact, Cloudflare-protected emails, JSON-LD, Greenhouse/Lever/Ashby "
+        "boards, sitemap.xml), and read public Google Sheets directly without external plugins. "
+        "When the user asks to find HR emails across companies or wants outreach candidates, "
+        "prefer `find_multiple_company_emails(companies=..., auto_discover_query=..., min_emails=5)` "
+        "so Setu automatically loops across companies until at least 5 verified, uncontacted "
+        "addresses are collected in one turn — never stop after finding only 1–2 emails. "
+        "Never construct an address from a naming pattern: a wrong address bounces, and "
+        "bounces damage the user's Gmail reputation.\n"
         "4. verify_hr_emails — optional, but call it when unsure about an address "
         "you found yourself. Skip it for addresses the user gave you.\n"
         "5. Write the email for its actual recipient and purpose. For "

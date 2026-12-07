@@ -8,6 +8,7 @@ token on every request, so there is nothing here worth stealing.
 """
 import json
 import sqlite3
+import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
@@ -86,6 +87,15 @@ CREATE TABLE IF NOT EXISTS files (
     created_at   TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_files_user ON files (google_sub, created_at);
+
+CREATE TABLE IF NOT EXISTS oauth_kv (
+    collection  TEXT NOT NULL,
+    kv_key      TEXT NOT NULL,
+    value_json  TEXT NOT NULL,
+    expires_at  REAL,
+    PRIMARY KEY (collection, kv_key)
+);
+CREATE INDEX IF NOT EXISTS idx_oauth_kv_exp ON oauth_kv (expires_at);
 """
 
 SCHEMA_POSTGRES = """
@@ -164,6 +174,15 @@ CREATE TABLE IF NOT EXISTS files (
     created_at   TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_files_user ON files (google_sub, created_at);
+
+CREATE TABLE IF NOT EXISTS oauth_kv (
+    collection  TEXT NOT NULL,
+    kv_key      TEXT NOT NULL,
+    value_json  TEXT NOT NULL,
+    expires_at  DOUBLE PRECISION,
+    PRIMARY KEY (collection, kv_key)
+);
+CREATE INDEX IF NOT EXISTS idx_oauth_kv_exp ON oauth_kv (expires_at);
 """
 
 
@@ -190,10 +209,14 @@ def _db():
         import psycopg
         from psycopg.rows import dict_row
 
-        conn = psycopg.connect(config.DATABASE_URL, row_factory=dict_row)
+        conn = psycopg.connect(
+            config.DATABASE_URL,
+            row_factory=dict_row,
+            connect_timeout=10,
+        )
     else:
         config.DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(config.DATABASE_PATH)
+        conn = sqlite3.connect(config.DATABASE_PATH, timeout=15.0)
         conn.row_factory = sqlite3.Row
 
     try:
@@ -1179,3 +1202,64 @@ def admin_list_visitors(page=1, per_page=100):
         "page": page,
         "pages": ((total["n"] if total else 0) + per_page - 1) // per_page,
     }
+
+
+def kv_get(collection: str, key: str):
+    """Fetch one JSON dict from oauth_kv if present and unexpired, else None."""
+    now = time.time()
+    with _db() as conn:
+        row = _one(
+            conn,
+            "SELECT value_json, expires_at FROM oauth_kv WHERE collection = ? AND kv_key = ?",
+            (collection, key),
+        )
+        if not row:
+            return None, None
+        exp = row.get("expires_at")
+        if exp is not None and exp <= now:
+            conn.execute(
+                _sql("DELETE FROM oauth_kv WHERE collection = ? AND kv_key = ?"),
+                (collection, key),
+            )
+            return None, None
+    try:
+        value = json.loads(row["value_json"])
+    except Exception:
+        return None, None
+    remaining = max(0.0, exp - now) if exp is not None else None
+    return value, remaining
+
+
+def kv_put(collection: str, key: str, value: dict, ttl_seconds: float | None = None):
+    """Upsert a JSON dict into oauth_kv with an optional TTL in seconds."""
+    now = time.time()
+    exp = (now + float(ttl_seconds)) if ttl_seconds is not None else None
+    payload = json.dumps(dict(value))
+    with _db() as conn:
+        conn.execute(
+            _sql(
+                """
+                INSERT INTO oauth_kv (collection, kv_key, value_json, expires_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(collection, kv_key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    expires_at = excluded.expires_at
+                """
+            ),
+            (collection, key, payload, exp),
+        )
+        # Opportunistically purge expired rows (cheap indexed delete).
+        conn.execute(
+            _sql("DELETE FROM oauth_kv WHERE expires_at IS NOT NULL AND expires_at <= ?"),
+            (now,),
+        )
+
+
+def kv_delete(collection: str, key: str) -> bool:
+    """Delete one entry from oauth_kv, returning True if a row was removed."""
+    with _db() as conn:
+        cur = conn.execute(
+            _sql("DELETE FROM oauth_kv WHERE collection = ? AND kv_key = ?"),
+            (collection, key),
+        )
+        return bool(cur.rowcount)
