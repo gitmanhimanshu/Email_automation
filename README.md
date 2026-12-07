@@ -44,6 +44,46 @@ Setu serves three roles, and the role changes what a good email looks like:
 | `get_sent_history` | Everything already sent — what makes duplicate prevention possible. |
 | `get_my_stats` | The user's numbers at a glance — totals, companies reached, failures, quota, plan — for "show my stats". |
 
+## Verified Working & Live Endpoint Proof
+
+### Why unauthenticated MCP scanners report `"0 live handshakes"`
+`https://api.mimanasa.online/mcp` enforces **OAuth 2.1 with Google PKCE + Dynamic Client Registration (DCR)** (`gmail.send` only). Automated directory bots that send an unauthenticated `initialize` JSON-RPC request without completing Google sign-in receive **HTTP `401 Unauthorized`** with a `WWW-Authenticate` Bearer challenge — which is the required MCP Authorization behavior so Claude, ChatGPT, and Cursor automatically launch Google OAuth sign-in.
+
+### Reproducible Live Verification (checked 2026-12-07)
+Anyone can verify the live hosted MCP server and OAuth 2.1 metadata right now:
+
+```bash
+# 1. Server liveness & PostgreSQL connectivity (expected: 200 OK)
+curl -s https://api.mimanasa.online/health
+# -> {"status":"ok","database":{"backend":"postgres","ok":true},"service":"setu"}
+
+# 2. RFC 9728 OAuth Protected Resource Metadata (expected: 200 OK)
+curl -s https://api.mimanasa.online/.well-known/oauth-protected-resource/mcp
+# -> resource: https://api.mimanasa.online/mcp, scopes_supported: openid, userinfo.email, gmail.send
+
+# 3. OAuth 2.1 Authorization Server + Dynamic Client Registration (expected: 200 OK)
+curl -s https://api.mimanasa.online/.well-known/oauth-authorization-server
+# -> issuer: https://api.mimanasa.online/, authorization/token/register endpoints + PKCE S256 + CIMD
+
+# 4. Unauthenticated MCP initialize probe (expected: 401 OAuth challenge header)
+curl -i -s -X POST https://api.mimanasa.online/mcp \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize"}'
+# -> HTTP/1.1 401 Unauthorized
+# -> WWW-Authenticate: Bearer scope="openid https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/gmail.send", resource_metadata="https://api.mimanasa.online/.well-known/oauth-protected-resource/mcp"
+```
+
+### Video Walkthroughs & Interactive Demo
+- **Claude Desktop / claude.ai Walkthrough (recorded 2026-07-19):** [Watch Claude MCP Setup Video](https://res.cloudinary.com/dbizsbr3w/video/upload/v1784450250/New_chat_-_Claude_-_Google_Chrome_2026-07-19_13-39-07_pbqmwl.mp4)
+- **ChatGPT Screenshot Application Flow (recorded 2026-07-19):** [Watch Loom Recording](https://www.loom.com/share/2c9ef434e88746bca274bbc4f52fc00b)
+- **LinkedIn & Naukri End-to-End Outreach (recorded 2026-07-19):** [Watch Loom Recording](https://www.loom.com/share/9c5cf49cefd149a2a4395b97fb81b1f9)
+- **Live Interactive Demo & Tutorials:** [setu.mimanasa.online/how-it-works](https://setu.mimanasa.online/how-it-works) · [setu.mimanasa.online/tutorials](https://setu.mimanasa.online/tutorials)
+
+### Registry Manifests & Project Identity
+- **Official MCP Registry manifest:** [`server.json`](server.json) (`io.github.gitmanhimanshu/email_automation`)
+- **Glama maintainer manifest:** [`glama.json`](glama.json)
+- **Not affiliated with SetuHQ:** This repository (`gitmanhimanshu/Email_automation`) is **Setu** — a send-only Gmail outreach MCP server — and is unrelated to **SetuHQ** (PAN/GST/UPI fintech APIs).
+
 ## Architecture
 
 Built with **Python 3.12**, [FastMCP](https://gofastmcp.com), and the Gmail API. Three independent entry points share `core/`:
