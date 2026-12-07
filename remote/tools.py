@@ -9,7 +9,7 @@ import json
 import re
 import secrets
 
-from . import attachments, config, gmail, signals, storage, verify
+from . import attachments, config, crawler, gmail, signals, storage, verify
 from .app import mcp
 from .identity import current_user
 from .models import Application, Candidate
@@ -461,6 +461,13 @@ async def _send_one(
     """
     sub = identity["sub"]
     role = role_of(user)
+
+    if not (company or "").strip() and "@" in (to or ""):
+        dom = to.rsplit("@", 1)[1].strip().lower()
+        if dom and dom not in verify.CONSUMER_DOMAINS:
+            root = dom.split(".")[0]
+            if root:
+                company = root.replace("-", " ").title()
 
     if reply_to_send_id is not None and parent_send_id is None:
         ctx = storage.get_thread_context(sub, send_id=reply_to_send_id)
@@ -1032,3 +1039,123 @@ async def get_followups_due(
         limit=max(1, min(100, limit)),
     )
     return {"success": True, **plan}
+
+
+def _annotate_contacted(sub, entries, email_key="email"):
+    """Mark entries with `already_contacted: bool` using this user's send log."""
+    addrs = [e[email_key] for e in entries if e.get(email_key)]
+    contacted = storage.already_contacted(sub, addrs) if addrs else set()
+    for entry in entries:
+        addr = (entry.get(email_key) or "").strip().lower()
+        entry["already_contacted"] = addr in contacted
+    return contacted
+
+
+@mcp.tool
+async def scrape_careers_page(url: str, max_chars: int = 8000) -> dict:
+    """Built-in free crawler: read a public company, careers, or job page.
+
+    Use this instead of asking the user for external scraping plugins when
+    reading a company's website, careers page, Greenhouse/Lever board, or job
+    posting URL. Extracts clean page text, published email addresses (`mailto:`
+    and visible/obfuscated addresses) ranked with MX checks, `already_contacted`
+    flags, and discovered ATS / career links.
+
+    Note: login-walled portals like LinkedIn/Naukri/Indeed block cloud crawlers;
+    if one fails, ask the user for the company's official website/domain or to
+    paste the job description text.
+    """
+    _, identity = await current_user()
+    sub = identity["sub"]
+    storage.upsert_user(sub, identity["email"], identity.get("name"))
+
+    result = await crawler.scrape_page(url, max_chars=max_chars)
+    if result.get("success") and result.get("emails"):
+        _annotate_contacted(sub, result["emails"])
+    return result
+
+
+@mcp.tool
+async def find_company_emails(company_domain: str = "", max_pages: int = 6) -> dict:
+    """Built-in free email finder: crawl a company's domain for HR/hiring contacts.
+
+    Pass the company's domain or homepage URL (e.g. 'razorpay.com' or
+    'https://acme.ai'). If the user did not give you a company name or domain,
+    ask them which company they want to target before calling this — or if you
+    only know the company name, find its official domain first.
+
+    Setu crawls the homepage plus `/careers`, `/jobs`, `/contact`, `/about`,
+    `/team` and any career links discovered on the site in parallel using a
+    shared HTTP connection — no external scraping plugin needed.
+
+    Returns ranked email addresses with exact `source_url` citations, MX
+    verification status, `already_contacted` flags, and any Greenhouse/Lever/
+    Ashby ATS links found.
+    """
+    _, identity = await current_user()
+    sub = identity["sub"]
+    storage.upsert_user(sub, identity["email"], identity.get("name"))
+
+    result = await crawler.find_company_contacts(company_domain, max_pages=max_pages)
+    if result.get("success") and result.get("emails"):
+        _annotate_contacted(sub, result["emails"])
+    return result
+
+
+@mcp.tool
+async def load_recipients_from_sheet(
+    sheet_url: str,
+    verify_mx: bool = True,
+    limit: int = 100,
+) -> dict:
+    """Load recipients directly from a public Google Sheet (free CSV import).
+
+    The sheet must be shared as 'Anyone with the link can view' and include an
+    email column; name, company, job position, resume link, and source URL
+    columns are matched flexibly. Marks `already_contacted` per row and
+    optionally checks domain MX records so you can review before batch sending.
+    """
+    _, identity = await current_user()
+    sub = identity["sub"]
+    storage.upsert_user(sub, identity["email"], identity.get("name"))
+
+    try:
+        recipients = await crawler.fetch_public_sheet(sheet_url, limit=limit)
+    except Exception as exc:
+        return {"success": False, "error": str(exc)}
+
+    _annotate_contacted(sub, recipients)
+
+    if verify_mx:
+        mx_cache = {}
+        unique_domains = sorted(
+            {
+                r["email"].rsplit("@", 1)[1].lower()
+                for r in recipients
+                if "@" in r.get("email", "")
+            }
+        )
+        if unique_domains:
+            checks = await asyncio.to_thread(
+                lambda: {d: verify.domain_accepts_mail(d) for d in unique_domains}
+            )
+            mx_cache.update(checks)
+        for row in recipients:
+            addr = row.get("email", "")
+            if "@" in addr:
+                dom = addr.rsplit("@", 1)[1].lower()
+                ok, detail = mx_cache.get(dom, (False, "unverified"))
+                row["mx_ok"] = ok
+                row["mx_detail"] = detail
+            else:
+                row["mx_ok"] = False
+                row["mx_detail"] = "invalid email format"
+
+    already_count = sum(1 for r in recipients if r.get("already_contacted"))
+    return {
+        "success": True,
+        "count": len(recipients),
+        "new_count": len(recipients) - already_count,
+        "already_contacted_count": already_count,
+        "recipients": recipients,
+    }

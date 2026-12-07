@@ -19,7 +19,14 @@ class Application(BaseModel):
     to: str = Field(description="Recipient address")
     subject: str = Field(description="Subject line")
     body: str = Field(description="Plain text body, written for this company specifically")
-    company: str | None = Field(default=None)
+    company: str | None = Field(
+        default=None,
+        description=(
+            "Company name (always provide this so open tracking and follow-ups "
+            "group by company; infer from the job post/domain or ask the user "
+            "if no company name was given)"
+        ),
+    )
     source_url: str | None = Field(
         default=None, description="Page URL where the address was found"
     )
