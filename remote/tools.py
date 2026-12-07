@@ -9,6 +9,8 @@ import json
 import re
 import secrets
 
+from fastmcp import Context
+
 from . import attachments, config, crawler, gmail, signals, storage, verify
 from .app import mcp
 from .identity import current_user
@@ -375,8 +377,25 @@ async def delete_link(name: str) -> dict:
     }
 
 
+async def _report(ctx, progress, total, message):
+    """Stream live MCP progress + log updates to the AI client if supported."""
+    if ctx is None:
+        return
+    try:
+        await ctx.report_progress(progress=progress, total=total, message=message)
+    except Exception:
+        pass
+    try:
+        await ctx.info(message)
+    except Exception:
+        pass
+
+
 @mcp.tool
-async def verify_hr_emails(candidates: list[Candidate]) -> dict:
+async def verify_hr_emails(
+    candidates: list[Candidate],
+    ctx: Context | None = None,
+) -> dict:
     """Check HR addresses before using them. Advisory - it does not block sending.
 
     Useful when you are unsure about an address: it confirms the domain can
@@ -386,6 +405,7 @@ async def verify_hr_emails(candidates: list[Candidate]) -> dict:
     It cannot confirm a mailbox exists, only that the domain accepts mail. Prefer
     published careers@ / jobs@ addresses over personal ones.
     """
+    await _report(ctx, 0, 2, f"Verifying MX records & citations for {len(candidates)} email(s)...")
     _, identity = await current_user()
 
     checks = await asyncio.to_thread(
@@ -400,6 +420,12 @@ async def verify_hr_emails(candidates: list[Candidate]) -> dict:
             entry["already_contacted"] = True
 
     usable = [c for c in checks if c["ok"] and not c.get("already_contacted")]
+    await _report(
+        ctx,
+        2,
+        2,
+        f"Verified {len(checks)} address(es): {len(usable)} usable, {len(checks) - len(passed)} rejected.",
+    )
     return {
         "checked": len(checks),
         "usable": len(usable),
@@ -588,6 +614,7 @@ async def send_application(
     resume_format: str = "both",
     pdf_path: str | None = None,
     reply_to_send_id: int | None = None,
+    ctx: Context | None = None,
 ) -> dict:
     """Send ONE email from the user's Gmail. Irreversible.
 
@@ -606,6 +633,7 @@ async def send_application(
 
     If attach_pdf is True and resume_format in ("both", "pdf_only"), Setu automatically fetches the PDF from the user's saved Google Drive link (or optional `pdf_path`) and attaches it as a PDF (e.g. Resume_Himanshu_Yadav.pdf).
     """
+    await _report(ctx, 0, 3, f"Checking account limits & preparing email for {to}...")
     access_token, identity = await current_user()
     sub = identity["sub"]
     storage.upsert_user(sub, identity["email"], identity.get("name"))
@@ -617,10 +645,12 @@ async def send_application(
         return denied
 
     if config.VERIFY_HR_EMAILS:
+        await _report(ctx, 1, 3, f"Verifying domain MX records for {to}...")
         check = await asyncio.to_thread(verify.check, to, source_url, company)
         if not check["ok"]:
             return {"success": False, "to": to, "error": "; ".join(check["reasons"])}
 
+    await _report(ctx, 2, 3, f"Attaching resume & sending email to {to} via Gmail...")
     result, err = await _send_one(
         access_token,
         identity,
@@ -641,6 +671,12 @@ async def send_application(
         return err
 
     storage.record_sends(sub, [result])
+    await _report(
+        ctx,
+        3,
+        3,
+        f"Email sent to {to}." if result.get("success") else f"Failed to send to {to}.",
+    )
     return result
 
 
@@ -655,6 +691,7 @@ async def send_followup(
     attach_pdf: bool = False,
     link_name: str | None = None,
     resume_format: str = "both",
+    ctx: Context | None = None,
 ) -> dict:
     """Send a follow-up email replying in the same Gmail thread. Irreversible.
 
@@ -681,6 +718,7 @@ async def send_followup(
             "error": "Provide `send_id` (from get_followups_due/get_sent_history) or `to` email.",
         }
 
+    await _report(ctx, 0, 3, "Resolving original Gmail thread & Message-ID headers...")
     access_token, identity = await current_user()
     sub = identity["sub"]
     storage.upsert_user(sub, identity["email"], identity.get("name"))
@@ -690,8 +728,8 @@ async def send_followup(
     if denied:
         return denied
 
-    ctx = storage.get_thread_context(sub, send_id=send_id, to_email=to)
-    if not ctx:
+    ctx_thread = storage.get_thread_context(sub, send_id=send_id, to_email=to)
+    if not ctx_thread:
         return {
             "success": False,
             "error": (
@@ -700,8 +738,9 @@ async def send_followup(
             ),
         }
 
-    target_email = ctx["to_email"]
-    final_subject = (subject or "").strip() or signals._reply_subject(ctx["original_subject"])
+    target_email = ctx_thread["to_email"]
+    final_subject = (subject or "").strip() or signals._reply_subject(ctx_thread["original_subject"])
+    await _report(ctx, 2, 3, f"Sending follow-up #{ctx_thread['followup_count'] + 1} to {target_email}...")
 
     result, err = await _send_one(
         access_token,
@@ -710,24 +749,25 @@ async def send_followup(
         to=target_email,
         subject=final_subject,
         body=body,
-        company=ctx["company"],
-        source_url=ctx["source_url"],
+        company=ctx_thread["company"],
+        source_url=ctx_thread["source_url"],
         include_link=include_link,
-        link_name=link_name if link_name is not None else ctx["link_name"],
+        link_name=link_name if link_name is not None else ctx_thread["link_name"],
         attach_pdf=attach_pdf,
         resume_format=resume_format,
-        thread_id=None if new_thread else ctx["thread_id"],
-        in_reply_to=None if new_thread else ctx["in_reply_to"],
-        references=None if new_thread else ctx["references"],
-        parent_send_id=ctx["root_send_id"],
+        thread_id=None if new_thread else ctx_thread["thread_id"],
+        in_reply_to=None if new_thread else ctx_thread["in_reply_to"],
+        references=None if new_thread else ctx_thread["references"],
+        parent_send_id=ctx_thread["root_send_id"],
         is_followup=True,
     )
     if err:
         return err
 
     storage.record_sends(sub, [result])
-    result["replied_in_thread"] = bool(not new_thread and (ctx["thread_id"] or ctx["in_reply_to"]))
-    result["followup_number"] = ctx["followup_count"] + 1
+    result["replied_in_thread"] = bool(not new_thread and (ctx_thread["thread_id"] or ctx_thread["in_reply_to"]))
+    result["followup_number"] = ctx_thread["followup_count"] + 1
+    await _report(ctx, 3, 3, f"Follow-up sent to {target_email}.")
     return result
 
 
@@ -738,6 +778,7 @@ async def send_applications(
     include_link: bool = True,
     attach_pdf: bool = True,
     resume_format: str = "both",
+    ctx: Context | None = None,
 ) -> dict:
     """Send a batch of emails, pausing between each. Irreversible.
 
@@ -763,6 +804,9 @@ async def send_applications(
             ),
         }
 
+    total_apps = len(applications)
+    await _report(ctx, 0, total_apps, f"Preparing batch of {total_apps} email(s)...")
+
     access_token, identity = await current_user()
     sub = identity["sub"]
     storage.upsert_user(sub, identity["email"], identity.get("name"))
@@ -778,6 +822,7 @@ async def send_applications(
 
     verdict = {}
     if config.VERIFY_HR_EMAILS:
+        await _report(ctx, 0, total_apps, f"Checking MX records for {total_apps} recipient(s)...")
         checks = await asyncio.to_thread(
             verify.check_many,
             [
@@ -791,7 +836,7 @@ async def send_applications(
     sent, skipped = [], []
     pdf_cache = {}
 
-    for application in applications:
+    for idx, application in enumerate(applications):
         if config.VERIFY_HR_EMAILS:
             check = verdict.get(application.to, {})
             if not check.get("ok"):
@@ -814,6 +859,9 @@ async def send_applications(
                 }
             )
             continue
+
+        label = f"{application.to}" + (f" ({application.company})" if application.company else "")
+        await _report(ctx, idx, total_apps, f"Sending {idx + 1}/{total_apps} to {label}...")
 
         app_attach_pdf = application.attach_pdf if application.attach_pdf is not None else attach_pdf
         app_resume_format = application.resume_format if application.resume_format is not None else resume_format
@@ -840,13 +888,25 @@ async def send_applications(
 
         sent.append(result)
 
-        if pause and len(sent) < len(applications):
+        if pause and idx < total_apps - 1:
+            await _report(
+                ctx,
+                idx + 1,
+                total_apps,
+                f"Sent {idx + 1}/{total_apps}. Pacing {pause}s for Gmail deliverability...",
+            )
             await asyncio.sleep(pause)
 
     if sent:
         storage.record_sends(sub, sent)
 
     succeeded = sum(1 for r in sent if r["success"])
+    await _report(
+        ctx,
+        total_apps,
+        total_apps,
+        f"Batch complete: {succeeded} sent, {len(sent) - succeeded} failed, {len(skipped)} skipped.",
+    )
     return {
         "success": True,
         "sent": succeeded,
@@ -996,6 +1056,7 @@ async def get_followups_due(
     max_followups: int = 3,
     signal_filter: str | None = None,
     limit: int = 50,
+    ctx: Context | None = None,
 ) -> dict:
     """Find sent emails due for a follow-up, grouped by engagement signal.
 
@@ -1025,6 +1086,7 @@ async def get_followups_due(
                 "error": "signal_filter must be one of: hot, warm, opened, cold",
             }
 
+    await _report(ctx, 0, 2, "Analyzing sent threads & link-open signals...")
     _, identity = await current_user()
     sub = identity["sub"]
     storage.upsert_user(sub, identity["email"], identity.get("name"))
@@ -1038,6 +1100,7 @@ async def get_followups_due(
         signal_filter=cleaned_filter,
         limit=max(1, min(100, limit)),
     )
+    await _report(ctx, 2, 2, f"Checked {plan['total_threads_checked']} thread(s): {plan['total_due']} follow-up(s) due.")
     return {"success": True, **plan}
 
 
@@ -1052,7 +1115,11 @@ def _annotate_contacted(sub, entries, email_key="email"):
 
 
 @mcp.tool
-async def scrape_careers_page(url: str, max_chars: int = 8000) -> dict:
+async def scrape_careers_page(
+    url: str,
+    max_chars: int = 8000,
+    ctx: Context | None = None,
+) -> dict:
     """Built-in free crawler: read a public company, careers, or job page.
 
     Use this instead of asking the user for external scraping plugins when
@@ -1069,14 +1136,21 @@ async def scrape_careers_page(url: str, max_chars: int = 8000) -> dict:
     sub = identity["sub"]
     storage.upsert_user(sub, identity["email"], identity.get("name"))
 
-    result = await crawler.scrape_page(url, max_chars=max_chars)
+    async def _on_progress(done, total, msg):
+        await _report(ctx, done, total, msg)
+
+    result = await crawler.scrape_page(url, max_chars=max_chars, on_progress=_on_progress)
     if result.get("success") and result.get("emails"):
         _annotate_contacted(sub, result["emails"])
     return result
 
 
 @mcp.tool
-async def find_company_emails(company_domain: str = "", max_pages: int = 6) -> dict:
+async def find_company_emails(
+    company_domain: str = "",
+    max_pages: int = 6,
+    ctx: Context | None = None,
+) -> dict:
     """Built-in free email finder: crawl a company's domain for HR/hiring contacts.
 
     Pass the company's domain or homepage URL (e.g. 'razorpay.com' or
@@ -1096,9 +1170,20 @@ async def find_company_emails(company_domain: str = "", max_pages: int = 6) -> d
     sub = identity["sub"]
     storage.upsert_user(sub, identity["email"], identity.get("name"))
 
-    result = await crawler.find_company_contacts(company_domain, max_pages=max_pages)
+    async def _on_progress(done, total, msg):
+        await _report(ctx, done, total, msg)
+
+    result = await crawler.find_company_contacts(
+        company_domain, max_pages=max_pages, on_progress=_on_progress
+    )
     if result.get("success") and result.get("emails"):
         _annotate_contacted(sub, result["emails"])
+        await _report(
+            ctx,
+            len(result.get("pages_checked") or []),
+            len(result.get("pages_checked") or []),
+            f"Found {len(result['emails'])} email(s) across {len(result.get('pages_checked') or [])} page(s) on {result.get('domain')}.",
+        )
     return result
 
 
@@ -1107,6 +1192,7 @@ async def load_recipients_from_sheet(
     sheet_url: str,
     verify_mx: bool = True,
     limit: int = 100,
+    ctx: Context | None = None,
 ) -> dict:
     """Load recipients directly from a public Google Sheet (free CSV import).
 
@@ -1115,6 +1201,7 @@ async def load_recipients_from_sheet(
     columns are matched flexibly. Marks `already_contacted` per row and
     optionally checks domain MX records so you can review before batch sending.
     """
+    await _report(ctx, 0, 3, "Fetching public Google Sheet...")
     _, identity = await current_user()
     sub = identity["sub"]
     storage.upsert_user(sub, identity["email"], identity.get("name"))
@@ -1135,6 +1222,12 @@ async def load_recipients_from_sheet(
                 if "@" in r.get("email", "")
             }
         )
+        await _report(
+            ctx,
+            2,
+            3,
+            f"Checking MX records for {len(unique_domains)} unique domain(s)...",
+        )
         if unique_domains:
             checks = await asyncio.to_thread(
                 lambda: {d: verify.domain_accepts_mail(d) for d in unique_domains}
@@ -1152,6 +1245,12 @@ async def load_recipients_from_sheet(
                 row["mx_detail"] = "invalid email format"
 
     already_count = sum(1 for r in recipients if r.get("already_contacted"))
+    await _report(
+        ctx,
+        3,
+        3,
+        f"Loaded {len(recipients)} contact(s): {len(recipients) - already_count} new, {already_count} already contacted.",
+    )
     return {
         "success": True,
         "count": len(recipients),

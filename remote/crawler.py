@@ -508,8 +508,11 @@ async def _try_ats_jobs(url, client=None):
     return None
 
 
-async def scrape_page(url, max_chars=8000, client=None):
+async def scrape_page(url, max_chars=8000, client=None, on_progress=None):
     """Fetch and parse a public webpage or ATS board for text, emails, and career links."""
+    if on_progress:
+        await on_progress(0, 3, f"Fetching {urlparse(url).netloc or url}...")
+
     ats_data = await _try_ats_jobs(url, client=client)
     body, final_url, status, headers, err = await _safe_fetch(url, client=client)
 
@@ -534,6 +537,9 @@ async def scrape_page(url, max_chars=8000, client=None):
             "error": f"Page returned HTTP {status}.",
         }
 
+    if on_progress:
+        await on_progress(1, 3, "Extracting job details, emails, and ATS links...")
+
     content_type = (headers.get("content-type") or "").lower()
     if "html" in content_type or "<html" in (body or "")[:500].lower():
         parser = _PageParser(final_url)
@@ -553,9 +559,15 @@ async def scrape_page(url, max_chars=8000, client=None):
 
     raw_emails = extract_emails_from_text(clean_text, mailto_list=mailto_list)
     host = urlparse(final_url).hostname
+    if on_progress:
+        await on_progress(2, 3, f"Verifying {len(raw_emails)} discovered email(s)...")
+
     ranked_emails = await asyncio.to_thread(
         _enrich_and_rank_emails, raw_emails, host, final_url
     )
+
+    if on_progress:
+        await on_progress(3, 3, f"Done: found {len(ranked_emails)} email(s) on {host or url}.")
 
     result = {
         "success": True,
@@ -599,7 +611,7 @@ def _normalize_domain_or_url(value):
     return f"https://{host}", host, None
 
 
-async def find_company_contacts(domain_or_url, max_pages=6):
+async def find_company_contacts(domain_or_url, max_pages=6, on_progress=None):
     """Crawl a company's homepage, /careers, /jobs, /contact, /about pages for emails & ATS links."""
     base_url, host, err = _normalize_domain_or_url(domain_or_url)
     if err:
@@ -608,6 +620,9 @@ async def find_company_contacts(domain_or_url, max_pages=6):
     max_pages = max(1, min(10, max_pages))
 
     async with httpx.AsyncClient(timeout=_FETCH_TIMEOUT, follow_redirects=False) as client:
+        if on_progress:
+            await on_progress(0, max_pages, f"Checking {host} homepage...")
+
         # Fetch homepage first so we discover custom career/contact paths (e.g. /work-with-us)
         home = await scrape_page(base_url, max_chars=4000, client=client)
         if not home.get("success") and not host.startswith("www."):
@@ -661,12 +676,24 @@ async def find_company_contacts(domain_or_url, max_pages=6):
                 candidate_urls.append(u)
 
         to_fetch = candidate_urls[: max(0, max_pages - 1)]
+        total_steps = 1 + len(to_fetch)
+        if on_progress:
+            await on_progress(1, total_steps, f"Crawling {len(to_fetch)} career/contact pages on {host}...")
+
         if to_fetch:
             sem = asyncio.Semaphore(5)
+            completed = 1
 
             async def _limited(target):
+                nonlocal completed
+                res = None
                 async with sem:
-                    return await scrape_page(target, max_chars=2500, client=client)
+                    res = await scrape_page(target, max_chars=2500, client=client)
+                completed += 1
+                if on_progress:
+                    path = urlparse(target).path or "/"
+                    await on_progress(completed, total_steps, f"Checked {host}{path}")
+                return res
 
             results = await asyncio.gather(*(_limited(u) for u in to_fetch), return_exceptions=True)
             for res in results:
