@@ -12,6 +12,7 @@ import asyncio
 import html
 import re
 import time
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from urllib.parse import urlparse
 
@@ -28,6 +29,10 @@ _AGGREGATOR_OR_ATS_HOSTS = {
     "arbeitnow.com",
     "remoteok.com",
     "remoteok.io",
+    "jobicy.com",
+    "himalayas.app",
+    "workingnomads.com",
+    "weworkremotely.com",
     "news.ycombinator.com",
     "linkedin.com",
     "naukri.com",
@@ -38,6 +43,8 @@ _AGGREGATOR_OR_ATS_HOSTS = {
     "jobs.ashbyhq.com",
     "apply.workable.com",
     "jobs.smartrecruiters.com",
+    "recruitee.com",
+    "breezy.hr",
     "wellfound.com",
     "angel.co",
     "ycombinator.com",
@@ -71,6 +78,30 @@ SOURCES = {
         "url": "https://hn.algolia.com/api/v1/search_by_date?tags=story&query=Ask%20HN%20Who%20is%20hiring&hitsPerPage=3",
         "site": "https://news.ycombinator.com",
         "ttl": 2700,  # 45m
+    },
+    "jobicy": {
+        "label": "Jobicy",
+        "url": "https://jobicy.com/api/v2/remote-jobs?count=50",
+        "site": "https://jobicy.com",
+        "ttl": 1800,  # 30m
+    },
+    "himalayas": {
+        "label": "Himalayas",
+        "url": "https://himalayas.app/jobs/api?limit=50",
+        "site": "https://himalayas.app",
+        "ttl": 1800,  # 30m
+    },
+    "workingnomads": {
+        "label": "Working Nomads",
+        "url": "https://www.workingnomads.com/api/exposed_jobs/",
+        "site": "https://www.workingnomads.com",
+        "ttl": 1800,  # 30m
+    },
+    "weworkremotely": {
+        "label": "We Work Remotely",
+        "url": "https://weworkremotely.com/remote-jobs.rss",
+        "site": "https://weworkremotely.com",
+        "ttl": 1800,  # 30m
     },
 }
 
@@ -311,8 +342,180 @@ def _normalize_hn_comments(thread_title, children):
     return jobs
 
 
+def _normalize_jobicy(payload):
+    jobs = []
+    for j in payload.get("jobs") or []:
+        url = j.get("url") or SOURCES["jobicy"]["site"]
+        raw_desc = j.get("jobDescription") or j.get("jobExcerpt") or ""
+        text, mailto, links = _html_to_text_and_links(raw_desc, url)
+        raw_emails = crawler.extract_emails_from_text(text, mailto_list=mailto)
+        emails = [e["email"] for e in raw_emails]
+        domain = _domain_from_emails(emails) or next(
+            (d for href, _ in links if (d := _domain_from_url(href))), None
+        )
+        tags = []
+        for field in (j.get("jobIndustry"), j.get("jobType"), j.get("jobLevel")):
+            if isinstance(field, list):
+                tags.extend(str(x) for x in field if x)
+            elif isinstance(field, str) and field:
+                tags.append(field)
+        jobs.append(
+            {
+                "source": "jobicy",
+                "source_label": SOURCES["jobicy"]["label"],
+                "source_url": url,
+                "apply_url": url,
+                "company": (j.get("companyName") or "").strip(),
+                "company_domain": domain,
+                "title": (j.get("jobTitle") or "").strip(),
+                "location": (j.get("jobGeo") or "Remote").strip(),
+                "remote": True,
+                "tags": tags[:8],
+                "salary": _format_salary(j.get("salaryMin"), j.get("salaryMax")),
+                "posted_at": j.get("pubDate"),
+                "emails": emails,
+                "summary": _clean_snippet(text),
+            }
+        )
+    return jobs
+
+
+def _normalize_himalayas(payload):
+    jobs = []
+    for j in payload.get("jobs") or []:
+        source_url = j.get("guid") or SOURCES["himalayas"]["site"]
+        apply_url = j.get("applicationLink") or source_url
+        text, mailto, links = _html_to_text_and_links(j.get("description") or j.get("excerpt") or "", source_url)
+        raw_emails = crawler.extract_emails_from_text(text, mailto_list=mailto)
+        emails = [e["email"] for e in raw_emails]
+        domain = (
+            _domain_from_emails(emails)
+            or _domain_from_url(apply_url)
+            or next((d for href, _ in links if (d := _domain_from_url(href))), None)
+        )
+        locs = [str(x) for x in (j.get("locationRestrictions") or []) if x]
+        tags = [str(x) for x in (j.get("categories") or []) if x][:8]
+        pub = j.get("pubDate")
+        posted_at = (
+            datetime.fromtimestamp(pub, tz=timezone.utc).isoformat(timespec="seconds")
+            if isinstance(pub, (int, float))
+            else (str(pub) if pub else None)
+        )
+        jobs.append(
+            {
+                "source": "himalayas",
+                "source_label": SOURCES["himalayas"]["label"],
+                "source_url": source_url,
+                "apply_url": apply_url,
+                "company": (j.get("companyName") or "").strip(),
+                "company_domain": domain,
+                "title": (j.get("title") or "").strip(),
+                "location": ", ".join(locs[:3]) if locs else "Remote",
+                "remote": True,
+                "tags": tags,
+                "salary": _format_salary(j.get("minSalary"), j.get("maxSalary")),
+                "posted_at": posted_at,
+                "emails": emails,
+                "summary": _clean_snippet(text),
+            }
+        )
+    return jobs
+
+
+def _normalize_workingnomads(payload):
+    jobs = []
+    if not isinstance(payload, list):
+        return jobs
+    for j in payload:
+        if not isinstance(j, dict):
+            continue
+        url = j.get("url") or SOURCES["workingnomads"]["site"]
+        text, mailto, links = _html_to_text_and_links(j.get("description") or "", url)
+        raw_emails = crawler.extract_emails_from_text(text, mailto_list=mailto)
+        emails = [e["email"] for e in raw_emails]
+        domain = _domain_from_emails(emails) or next(
+            (d for href, _ in links if (d := _domain_from_url(href))), None
+        )
+        raw_tags = j.get("tags") or ""
+        tags = (
+            [t.strip() for t in raw_tags.split(",") if t.strip()]
+            if isinstance(raw_tags, str)
+            else ([str(t) for t in raw_tags if t] if isinstance(raw_tags, list) else [])
+        )
+        if j.get("category_name"):
+            tags.insert(0, str(j["category_name"]))
+        jobs.append(
+            {
+                "source": "workingnomads",
+                "source_label": SOURCES["workingnomads"]["label"],
+                "source_url": url,
+                "apply_url": url,
+                "company": (j.get("company_name") or "").strip(),
+                "company_domain": domain,
+                "title": (j.get("title") or "").strip(),
+                "location": (j.get("location") or "Remote").strip(),
+                "remote": True,
+                "tags": tags[:8],
+                "salary": None,
+                "posted_at": j.get("pub_date"),
+                "emails": emails,
+                "summary": _clean_snippet(text),
+            }
+        )
+    return jobs
+
+
+def _normalize_weworkremotely_rss(rss_xml):
+    jobs = []
+    if not rss_xml:
+        return jobs
+    try:
+        root = ET.fromstring(rss_xml)
+    except ET.ParseError:
+        return jobs
+    for item in root.findall("./channel/item"):
+        full_title = (item.findtext("title") or "").strip()
+        if ":" in full_title:
+            company_part, role_part = full_title.split(":", 1)
+            company, title = company_part.strip(), role_part.strip()
+        else:
+            company, title = "We Work Remotely Company", full_title
+        link = (item.findtext("link") or item.findtext("guid") or SOURCES["weworkremotely"]["site"]).strip()
+        desc_html = item.findtext("description") or ""
+        text, mailto, links = _html_to_text_and_links(desc_html, link)
+        raw_emails = crawler.extract_emails_from_text(text, mailto_list=mailto)
+        emails = [e["email"] for e in raw_emails]
+        domain = _domain_from_emails(emails) or next(
+            (d for href, _ in links if (d := _domain_from_url(href))), None
+        )
+        region = (item.findtext("region") or item.findtext("country") or "Remote").strip()
+        skills = [s.strip() for s in (item.findtext("skills") or "").split(",") if s.strip()]
+        cat = (item.findtext("category") or "").strip()
+        if cat:
+            skills.insert(0, cat)
+        jobs.append(
+            {
+                "source": "weworkremotely",
+                "source_label": SOURCES["weworkremotely"]["label"],
+                "source_url": link,
+                "apply_url": link,
+                "company": company,
+                "company_domain": domain,
+                "title": title,
+                "location": region or "Remote",
+                "remote": True,
+                "tags": skills[:8],
+                "salary": None,
+                "posted_at": (item.findtext("pubDate") or "").strip() or None,
+                "emails": emails,
+                "summary": _clean_snippet(text),
+            }
+        )
+    return jobs
+
+
 async def _fetch_source_raw(source, client):
-    headers = {"User-Agent": _USER_AGENT, "Accept": "application/json"}
+    headers = {"User-Agent": _USER_AGENT, "Accept": "application/json, application/xml, text/xml, */*"}
     if source == "hn":
         r1 = await client.get(SOURCES["hn"]["url"], headers=headers)
         r1.raise_for_status()
@@ -334,6 +537,12 @@ async def _fetch_source_raw(source, client):
 
     resp = await client.get(SOURCES[source]["url"], headers=headers)
     resp.raise_for_status()
+    if source == "weworkremotely":
+        rss_text = getattr(resp, "text", None)
+        if not isinstance(rss_text, str):
+            raw_bytes = getattr(resp, "content", b"")
+            rss_text = raw_bytes.decode("utf-8", errors="replace") if isinstance(raw_bytes, (bytes, bytearray)) else ""
+        return _normalize_weworkremotely_rss(rss_text)
     payload = resp.json()
     if source == "remotive":
         return _normalize_remotive(payload)
@@ -341,6 +550,12 @@ async def _fetch_source_raw(source, client):
         return _normalize_arbeitnow(payload)
     if source == "remoteok":
         return _normalize_remoteok(payload)
+    if source == "jobicy":
+        return _normalize_jobicy(payload)
+    if source == "himalayas":
+        return _normalize_himalayas(payload)
+    if source == "workingnomads":
+        return _normalize_workingnomads(payload)
     return []
 
 

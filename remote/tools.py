@@ -1206,16 +1206,18 @@ async def find_company_emails(
     max_pages: int = 8,
     ctx: Context | None = None,
 ) -> dict:
-    """Built-in deep email finder: crawl a company's domain for HR/hiring contacts.
+    """Built-in deep email finder: crawl a company's name, domain, or URL for HR/hiring contacts.
 
-    Pass the company's domain or homepage URL (e.g. 'razorpay.com' or
-    'https://acme.ai'). If the user did not give you a company name or domain,
-    ask them which company they want to target before calling this — or if you
-    only know the company name, find its official domain first.
+    Pass a company domain/URL (e.g. 'razorpay.com' or 'https://acme.ai') or even
+    a company name ('PostHog', 'Stripe') — Setu auto-resolves names via Clearbit,
+    GitHub Orgs, and DuckDuckGo when possible.
 
-    Performs a 2-hop deep crawl across homepage, `/careers`, `/jobs`,
-    `/contact`, `/about`, `/team`, sub-links, Cloudflare-protected emails,
-    JSON-LD scripts, linked Greenhouse/Lever/Ashby boards, and `/sitemap.xml`.
+    Performs a 2-hop deep crawl using BeautifulSoup/lxml + tldextract across
+    homepage, `/careers`, `/jobs`, `/contact`, `/about`, `/team`, sub-links,
+    `careers.`/`jobs.` subdomains, Cloudflare-protected & JS-obfuscated emails,
+    JSON-LD/Next.js RSC scripts, SPA JS bundles, `/robots.txt` + sitemaps,
+    GitHub Org profiles, and Greenhouse/Lever/Ashby/Workable/SmartRecruiters/
+    Recruitee/BreezyHR ATS boards.
 
     Returns ranked email addresses with exact `source_url` citations, MX
     verification status, `already_contacted` flags, and any ATS links found.
@@ -1242,8 +1244,10 @@ async def find_company_emails(
 
 
 _AGGREGATOR_DOMAINS = {
-    "remotive.com", "arbeitnow.com", "remoteok.com", "news.ycombinator.com",
-    "linkedin.com", "indeed.com", "naukri.com", "glassdoor.com",
+    "remotive.com", "arbeitnow.com", "remoteok.com", "jobicy.com",
+    "himalayas.app", "workingnomads.com", "weworkremotely.com",
+    "news.ycombinator.com", "linkedin.com", "indeed.com", "naukri.com",
+    "glassdoor.com",
 }
 
 
@@ -1576,18 +1580,20 @@ async def search_jobs(
     limit: int = 20,
     ctx: Context | None = None,
 ) -> dict:
-    """Built-in free job search across Remotive, Arbeitnow, Remote OK, and HN Who is Hiring.
+    """Built-in free job search across 8 live public boards: Remotive, Arbeitnow,
+    Remote OK, HN Who is Hiring, Jobicy, Himalayas, Working Nomads, and We Work Remotely.
 
     Use this when the user asks to find open roles (e.g. 'find remote Python
     backend jobs' or 'search AI engineer openings') without needing external
-    job plugins. Uses TTL-cached public JSON APIs with graceful fallback.
+    job plugins. Uses TTL-cached public JSON & RSS APIs with graceful fallback.
 
     Pass `has_email_only=True` to focus on postings that already include a
     direct published HR/founder email (especially common on Hacker News Who is
     Hiring). Otherwise, use `company_domain` or `apply_url` from each result
-    with `find_company_emails` or `scrape_careers_page` to locate the real
-    hiring address, verify it, show the draft to the user, and send via
-    `send_application` (always passing `company` and `source_url`).
+    with `find_company_emails`, `find_multiple_company_emails`, or
+    `scrape_careers_page` to locate the real hiring address, verify it, show the
+    draft to the user, and send via `send_application` (always passing `company`
+    and `source_url`).
     """
     _, identity = await current_user()
     sub = identity["sub"]

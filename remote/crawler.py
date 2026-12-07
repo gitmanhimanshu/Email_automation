@@ -5,6 +5,7 @@ library so the hosted Docker image stays lightweight with zero extra runtime
 dependencies.
 """
 import asyncio
+import base64
 import csv
 import html
 import ipaddress
@@ -17,6 +18,16 @@ from io import StringIO
 from urllib.parse import unquote, urljoin, urlparse
 
 import httpx
+
+try:
+    from bs4 import BeautifulSoup
+except ImportError:  # pragma: no cover - fallback to stdlib HTMLParser
+    BeautifulSoup = None
+
+try:
+    import tldextract
+except ImportError:  # pragma: no cover
+    tldextract = None
 
 from . import verify
 
@@ -78,8 +89,56 @@ _ATS_HOSTS = {
     "jobs.ashbyhq.com": "ashby",
     "apply.workable.com": "workable",
     "jobs.smartrecruiters.com": "smartrecruiters",
+    "recruitee.com": "recruitee",
+    "breezy.hr": "breezy",
     "wellfound.com": "wellfound",
 }
+
+def _registrable_domain(host: str) -> tuple[str, str]:
+    """Return (registered_root_domain, org_slug) using tldextract when installed."""
+    clean = (host or "").strip().lower().removeprefix("www.")
+    if not clean:
+        return "", ""
+    if tldextract is not None:
+        try:
+            ext = tldextract.extract(clean)
+            if ext.domain and ext.suffix:
+                return f"{ext.domain}.{ext.suffix}", ext.domain
+            if ext.domain:
+                return ext.domain, ext.domain
+        except Exception:
+            pass
+    parts = [p for p in clean.split(".") if p]
+    if len(parts) >= 3 and parts[-2] in ("co", "com", "org", "net", "ac", "gov", "edu") and len(parts[-1]) == 2:
+        return ".".join(parts[-3:]), parts[-3]
+    if len(parts) >= 2:
+        return ".".join(parts[-2:]), parts[-2]
+    return clean, clean
+
+_VENDOR_SCRIPT_RE = re.compile(
+    r"(googletagmanager|google-analytics|gtag|analytics|segment|sentry|hotjar|"
+    r"intercom|hubspot|stripe|facebook|fbevents|clarity|mixpanel|amplitude|"
+    r"polyfill|webpack-runtime|framework-[0-9a-f]+|vendors?[-.])",
+    re.IGNORECASE,
+)
+
+_HIGH_SIGNAL_SCRIPT_RE = re.compile(
+    r"(app|main|index|contact|career|job|team|about|footer|page|layout|chunk)",
+    re.IGNORECASE,
+)
+
+_BASE64_ATOB_RE = re.compile(r"atob\s*\(\s*['\"]([A-Za-z0-9+/=]{8,120})['\"]\s*\)", re.IGNORECASE)
+_JS_CONCAT_RE = re.compile(
+    r"['\"]([A-Za-z0-9._%+-]{1,40})['\"]\s*\+\s*['\"]@['\"]\s*\+\s*['\"]([A-Za-z0-9.-]{3,80})['\"]"
+)
+
+_CRAWL_CACHE: dict[tuple[str, int, bool], tuple[float, dict]] = {}
+_CRAWL_CACHE_TTL = 1800.0
+
+
+def clear_crawl_cache():
+    """Clear the per-domain crawl cache (intended for tests)."""
+    _CRAWL_CACHE.clear()
 
 _WALLED_PORTALS = (
     "linkedin.com", "naukri.com", "indeed.com", "glassdoor.com",
@@ -235,8 +294,14 @@ async def _safe_fetch(
                 current = urljoin(safe_url, loc)
                 continue
 
-            raw = resp.content[:_MAX_BYTES]
-            content_type = resp.headers.get("content-type", "")
+            raw = getattr(resp, "content", b"")
+            if not isinstance(raw, (bytes, bytearray)):
+                return None, safe_url, 0, {}, "Invalid non-bytes HTTP response."
+            raw = raw[:_MAX_BYTES]
+            hdrs = getattr(resp, "headers", None) or {}
+            content_type = hdrs.get("content-type", "") if hasattr(hdrs, "get") else ""
+            if not isinstance(content_type, str):
+                content_type = ""
             charset = "utf-8"
             if "charset=" in content_type.lower():
                 charset = content_type.lower().split("charset=", 1)[1].split(";")[0].strip() or "utf-8"
@@ -244,7 +309,7 @@ async def _safe_fetch(
                 text = raw.decode(charset, errors="replace")
             except LookupError:
                 text = raw.decode("utf-8", errors="replace")
-            return text, str(resp.url), resp.status_code, dict(resp.headers), None
+            return text, str(resp.url), resp.status_code, dict(hdrs) if hasattr(hdrs, "items") else {}, None
 
         return None, current, 0, {}, "Too many redirects."
 
@@ -269,11 +334,13 @@ class _PageParser(HTMLParser):
         self.base_url = base_url
         self._skip_depth = 0
         self._in_json_script = False
+        self._in_any_script = False
         self._in_title = False
         self.title_parts = []
         self.meta_description = ""
         self.text_parts = []
         self.script_parts = []
+        self.script_srcs = []
         self.mailto_emails = []
         self.links = []
         self._current_href = None
@@ -290,11 +357,21 @@ class _PageParser(HTMLParser):
             if decoded and "@" in decoded:
                 self.mailto_emails.append(decoded)
 
+        # Combine split anti-spam attributes (e.g. data-user="hr" data-domain="acme.com")
+        u_part = (attr_map.get("data-user") or attr_map.get("data-name") or "").strip()
+        d_part = (attr_map.get("data-domain") or attr_map.get("data-host") or "").strip()
+        if u_part and d_part and "." in d_part:
+            self.mailto_emails.append(f"{u_part}@{d_part}")
+
         if tag == "script":
             stype = attr_map.get("type", "").lower()
             sid = attr_map.get("id", "").lower()
+            src = attr_map.get("src", "").strip()
+            if src and not src.startswith(("data:", "blob:")):
+                self.script_srcs.append(urljoin(self.base_url, src))
             if "ld+json" in stype or "json" in stype or sid == "__next_data__":
                 self._in_json_script = True
+            self._in_any_script = True
             self._skip_depth += 1
             return
 
@@ -340,6 +417,7 @@ class _PageParser(HTMLParser):
         if tag in self._SKIP_TAGS:
             if tag == "script":
                 self._in_json_script = False
+                self._in_any_script = False
             if self._skip_depth > 0:
                 self._skip_depth -= 1
             return
@@ -357,7 +435,11 @@ class _PageParser(HTMLParser):
 
     def handle_data(self, data):
         if self._in_json_script:
-            if "@" in data:
+            if "@" in data or "atob(" in data:
+                self.script_parts.append(data[:200_000])
+            return
+        if self._in_any_script:
+            if len(data) <= 200_000 and ("@" in data or "atob(" in data or "__next_f" in data):
                 self.script_parts.append(data)
             return
         if self._skip_depth > 0:
@@ -376,6 +458,110 @@ class _PageParser(HTMLParser):
 
     def title(self):
         return " ".join("".join(self.title_parts).split()).strip()
+
+
+def _parse_html_document(raw_html: str, base_url: str):
+    """Extract title, description, clean text, script text, script_srcs, mailtos, and links.
+
+    Uses BeautifulSoup (+ lxml when available) for resilient real-world HTML parsing,
+    and falls back cleanly to stdlib _PageParser if bs4 is absent.
+    """
+    if BeautifulSoup is None:
+        parser = _PageParser(base_url)
+        parser.feed(raw_html or "")
+        parser.close()
+        return (
+            parser.title(),
+            parser.meta_description,
+            parser.cleaned_text(),
+            "\n".join(parser.script_parts),
+            parser.script_srcs,
+            parser.mailto_emails,
+            parser.links,
+        )
+
+    try:
+        soup = BeautifulSoup(raw_html or "", "lxml")
+    except Exception:
+        soup = BeautifulSoup(raw_html or "", "html.parser")
+
+    title = " ".join((soup.title.get_text(" ", strip=True) if soup.title else "").split())
+    description = ""
+    for meta in soup.find_all("meta"):
+        mname = (meta.get("name") or meta.get("property") or "").lower()
+        if mname in ("description", "og:description") and not description:
+            description = (meta.get("content") or "").strip()
+
+    mailto_emails = []
+    script_parts = []
+    script_srcs = []
+    links = []
+    extra_attr_tokens = []
+
+    for tag in soup.find_all(True):
+        cf_hex = (tag.get("data-cfemail") or "").strip()
+        if cf_hex:
+            dec = _decode_cfemail(cf_hex)
+            if dec and "@" in dec:
+                mailto_emails.append(dec)
+
+        u_part = (tag.get("data-user") or tag.get("data-name") or "").strip()
+        d_part = (tag.get("data-domain") or tag.get("data-host") or "").strip()
+        if u_part and d_part and "." in d_part:
+            mailto_emails.append(f"{u_part}@{d_part}")
+
+        for attr_key in ("data-email", "aria-label", "title", "content"):
+            val = tag.get(attr_key)
+            if isinstance(val, str) and "@" in val:
+                extra_attr_tokens.append(val)
+
+    for a in soup.find_all("a", href=True):
+        href = (a.get("href") or "").strip()
+        if href.lower().startswith("mailto:"):
+            addr = unquote(href[7:].split("?", 1)[0]).strip()
+            if addr:
+                mailto_emails.append(addr)
+        else:
+            cf_match = _CF_EMAIL_RE.search(href)
+            if cf_match:
+                dec = _decode_cfemail(cf_match.group(1))
+                if dec and "@" in dec:
+                    mailto_emails.append(dec)
+            if href and not href.startswith(("#", "javascript:", "tel:")):
+                label = " ".join(a.get_text(" ", strip=True).split())
+                links.append((urljoin(base_url, href), label))
+
+    for sc in soup.find_all("script"):
+        src = (sc.get("src") or "").strip()
+        if src and not src.startswith(("data:", "blob:")):
+            script_srcs.append(urljoin(base_url, src))
+        stype = (sc.get("type") or "").lower()
+        sid = (sc.get("id") or "").lower()
+        data = sc.string or sc.get_text() or ""
+        if data and len(data) <= 200_000:
+            if "ld+json" in stype or "json" in stype or sid == "__next_data__" or (
+                "@" in data or "atob(" in data or "__next_f" in data
+            ):
+                script_parts.append(data)
+
+    for invisible in soup(["script", "style", "noscript", "svg", "template"]):
+        invisible.decompose()
+
+    visible = soup.get_text("\n")
+    lines = [" ".join(ln.split()) for ln in visible.splitlines()]
+    clean_text = "\n".join(ln for ln in lines if ln)
+    if extra_attr_tokens:
+        clean_text = f"{clean_text}\n{' '.join(extra_attr_tokens)}".strip()
+
+    return (
+        title,
+        description,
+        clean_text,
+        "\n".join(script_parts),
+        script_srcs,
+        mailto_emails,
+        links,
+    )
 
 
 def _clean_email(candidate):
@@ -413,6 +599,20 @@ def extract_emails_from_text(text, mailto_list=None):
         dom = re.sub(r"\s*(?:\[dot\]|\(dot\))\s*", ".", match.group(2), flags=re.IGNORECASE)
         dom = re.sub(r"\s*\.\s*", ".", dom).strip()
         cleaned = _clean_email(f"{local}@{dom}")
+        if cleaned and cleaned not in found:
+            found[cleaned] = {"email": cleaned, "from_mailto": False}
+
+    for match in _JS_CONCAT_RE.finditer(decoded_text):
+        cleaned = _clean_email(f"{match.group(1)}@{match.group(2)}")
+        if cleaned and cleaned not in found:
+            found[cleaned] = {"email": cleaned, "from_mailto": False}
+
+    for match in _BASE64_ATOB_RE.finditer(decoded_text):
+        try:
+            decoded_b64 = base64.b64decode(match.group(1), validate=True).decode("utf-8", errors="ignore")
+        except Exception:
+            continue
+        cleaned = _clean_email(decoded_b64.removeprefix("mailto:"))
         if cleaned and cleaned not in found:
             found[cleaned] = {"email": cleaned, "from_mailto": False}
 
@@ -586,7 +786,120 @@ async def _try_ats_jobs(url, client=None):
             except Exception:
                 pass
 
+    if host == "apply.workable.com" and parts:
+        slug = parts[0]
+        api_url = f"https://apply.workable.com/api/v1/widget/accounts/{slug}"
+        text, _, status, _, err = await _safe_fetch(api_url, accept="application/json", client=client)
+        if not err and status == 200 and text:
+            try:
+                data = json.loads(text)
+                raw_jobs = data.get("jobs") or []
+                jobs = [
+                    {
+                        "title": j.get("title"),
+                        "location": (j.get("city") or "") or j.get("country"),
+                        "team": j.get("department"),
+                        "url": j.get("url") or j.get("shortlink"),
+                    }
+                    for j in raw_jobs[:40]
+                ]
+                blob = "\n".join((j.get("description") or "") for j in raw_jobs[:25])
+                ats_emails = extract_emails_from_text(blob)
+                return {"provider": "workable", "board": slug, "jobs": jobs, "emails": ats_emails}
+            except Exception:
+                pass
+
+    if host == "jobs.smartrecruiters.com" and parts:
+        company = parts[0]
+        api_url = f"https://api.smartrecruiters.com/v1/companies/{company}/postings?limit=40"
+        text, _, status, _, err = await _safe_fetch(api_url, accept="application/json", client=client)
+        if not err and status == 200 and text:
+            try:
+                data = json.loads(text)
+                raw_jobs = data.get("content") or []
+                jobs = [
+                    {
+                        "title": j.get("name"),
+                        "location": (j.get("location") or {}).get("city"),
+                        "team": (j.get("department") or {}).get("label"),
+                        "url": f"https://jobs.smartrecruiters.com/{company}/{j.get('id')}" if j.get("id") else None,
+                    }
+                    for j in raw_jobs[:40]
+                ]
+                return {"provider": "smartrecruiters", "board": company, "jobs": jobs, "emails": []}
+            except Exception:
+                pass
+
+    if host.endswith(".recruitee.com"):
+        slug = host.split(".", 1)[0]
+        api_url = f"https://{slug}.recruitee.com/api/offers/"
+        text, _, status, _, err = await _safe_fetch(api_url, accept="application/json", client=client)
+        if not err and status == 200 and text:
+            try:
+                data = json.loads(text)
+                raw_jobs = data.get("offers") or []
+                jobs = [
+                    {
+                        "title": j.get("title"),
+                        "location": j.get("location"),
+                        "team": j.get("department"),
+                        "url": j.get("careers_url"),
+                    }
+                    for j in raw_jobs[:40]
+                ]
+                blob = "\n".join((j.get("description") or "") for j in raw_jobs[:25])
+                ats_emails = extract_emails_from_text(blob)
+                return {"provider": "recruitee", "board": slug, "jobs": jobs, "emails": ats_emails}
+            except Exception:
+                pass
+
+    if host.endswith(".breezy.hr"):
+        slug = host.split(".", 1)[0]
+        api_url = f"https://{slug}.breezy.hr/json"
+        text, _, status, _, err = await _safe_fetch(api_url, accept="application/json", client=client)
+        if not err and status == 200 and text:
+            try:
+                raw_jobs = json.loads(text)
+                if isinstance(raw_jobs, list):
+                    jobs = [
+                        {
+                            "title": j.get("name"),
+                            "location": (j.get("location") or {}).get("name"),
+                            "team": (j.get("department") or ""),
+                            "url": j.get("url"),
+                        }
+                        for j in raw_jobs[:40]
+                    ]
+                    return {"provider": "breezy", "board": slug, "jobs": jobs, "emails": []}
+            except Exception:
+                pass
+
     return None
+
+
+async def _probe_ats_for_slug(slug: str, client):
+    """Concurrently probe Greenhouse, Lever, and Ashby public boards by company slug."""
+    clean_slug = re.sub(r"[^a-z0-9-]", "", (slug or "").lower())
+    if len(clean_slug) < 2:
+        return [], []
+    candidates = [
+        ("greenhouse", f"https://boards.greenhouse.io/{clean_slug}"),
+        ("lever", f"https://jobs.lever.co/{clean_slug}"),
+        ("ashby", f"https://jobs.ashbyhq.com/{clean_slug}"),
+    ]
+    results = await asyncio.gather(
+        *(_try_ats_jobs(url, client=client) for _, url in candidates),
+        return_exceptions=True,
+    )
+    found_ats, found_emails = [], []
+    for (provider, url), res in zip(candidates, results):
+        if isinstance(res, dict) and res.get("jobs"):
+            found_ats.append({"provider": provider, "url": url, "label": f"{provider} ({len(res['jobs'])} jobs)"})
+            for ae in res.get("emails") or []:
+                ae_copy = dict(ae)
+                ae_copy["source_url"] = url
+                found_emails.append(ae_copy)
+    return found_ats, found_emails
 
 
 async def scrape_page(url, max_chars=8000, client=None, on_progress=None):
@@ -623,20 +936,22 @@ async def scrape_page(url, max_chars=8000, client=None, on_progress=None):
 
     content_type = (headers.get("content-type") or "").lower()
     if "html" in content_type or "<html" in (body or "")[:500].lower():
-        parser = _PageParser(final_url)
-        parser.feed(body or "")
-        parser.close()
-        title = parser.title()
-        description = parser.meta_description
-        clean_text = parser.cleaned_text()
-        script_text = "\n".join(parser.script_parts)
-        mailto_list = parser.mailto_emails
-        ats_links, career_links = _extract_ats_links(parser.links)
+        (
+            title,
+            description,
+            clean_text,
+            script_text,
+            script_srcs,
+            mailto_list,
+            parsed_links,
+        ) = _parse_html_document(body or "", final_url)
+        ats_links, career_links = _extract_ats_links(parsed_links)
     else:
         title = ""
         description = ""
         clean_text = body or ""
         script_text = ""
+        script_srcs = []
         mailto_list = []
         ats_links, career_links = [], []
 
@@ -671,6 +986,7 @@ async def scrape_page(url, max_chars=8000, client=None, on_progress=None):
         "emails": ranked_emails,
         "ats_links": ats_links,
         "career_links": career_links,
+        "script_srcs": script_srcs[:12],
         "text": clean_text[: max(500, min(20000, max_chars))],
         "truncated": len(clean_text) > max(500, min(20000, max_chars)),
     }
@@ -703,37 +1019,218 @@ def _normalize_domain_or_url(value):
     return f"https://{host}", host, None
 
 
+async def _fetch_github_org_contacts(slug: str, client=None):
+    """Fetch public company email & homepage from GitHub's zero-key Orgs API."""
+    clean_slug = re.sub(r"[^a-z0-9-]", "", (slug or "").lower())
+    if len(clean_slug) < 2:
+        return None, None
+    api_url = f"https://api.github.com/orgs/{clean_slug}"
+    try:
+        text, _, status, _, err = await _safe_fetch(api_url, accept="application/json", client=client)
+    except Exception:
+        return None, None
+    if err or status != 200 or not isinstance(text, str) or not text:
+        return None, None
+    try:
+        data = json.loads(text)
+    except Exception:
+        return None, None
+    if not isinstance(data, dict):
+        return None, None
+    email = _clean_email(data.get("email"))
+    blog = (data.get("blog") or "").strip()
+    if blog and not blog.startswith(("http://", "https://")):
+        blog = f"https://{blog}"
+    return email, blog or None
+
+
+async def resolve_company_domain(company_name: str, client=None) -> str | None:
+    """Resolve a company name (e.g. 'Razorpay') to its domain via Clearbit, GitHub Orgs & DuckDuckGo."""
+    query = (company_name or "").strip()
+    if not query:
+        return None
+    from urllib.parse import quote_plus
+
+    # 1. Clearbit public company autocomplete
+    api_url = f"https://autocomplete.clearbit.com/v1/companies/suggest?query={quote_plus(query)}"
+    try:
+        text, _, status, _, err = await _safe_fetch(api_url, accept="application/json", client=client)
+        if not err and status == 200 and isinstance(text, str) and text:
+            items = json.loads(text)
+            if isinstance(items, list) and items:
+                q_low = re.sub(r"[^a-z0-9]", "", query.lower())
+                for item in items:
+                    name = re.sub(r"[^a-z0-9]", "", (item.get("name") or "").lower())
+                    dom = (item.get("domain") or "").strip().lower()
+                    if dom and (name == q_low or q_low in name):
+                        return dom
+                first_dom = (items[0].get("domain") or "").strip().lower()
+                if first_dom:
+                    return first_dom
+    except Exception:
+        pass
+
+    # 2. GitHub Public Org API (great for dev/tech startups)
+    slug = re.sub(r"[^a-z0-9-]", "", query.lower().replace(" ", ""))
+    if slug:
+        _, blog = await _fetch_github_org_contacts(slug, client=client)
+        if blog:
+            host = (urlparse(blog).hostname or "").lower().removeprefix("www.")
+            if host and "." in host and "github.com" not in host:
+                return host
+
+    # 3. DuckDuckGo Instant Answer official entity URL fallback
+    try:
+        ddg_url = f"https://api.duckduckgo.com/?q={quote_plus(query)}&format=json&no_redirect=1"
+        text, _, status, _, err = await _safe_fetch(ddg_url, accept="application/json", client=client)
+        if not err and status == 200 and isinstance(text, str) and text:
+            data = json.loads(text)
+            for key in ("AbstractURL",):
+                u = (data.get(key) or "").strip()
+                if u.startswith(("http://", "https://")):
+                    h = (urlparse(u).hostname or "").lower().removeprefix("www.")
+                    if h and not any(w in h for w in ("wikipedia.org", "wikidata.org", "duckduckgo.com", "linkedin.com")):
+                        return h
+            for res in data.get("Results") or []:
+                fu = (res.get("FirstURL") or "").strip()
+                if fu.startswith(("http://", "https://")):
+                    h = (urlparse(fu).hostname or "").lower().removeprefix("www.")
+                    if h and not any(w in h for w in ("wikipedia.org", "duckduckgo.com")):
+                        return h
+    except Exception:
+        pass
+
+    return None
+
+
+async def _mine_js_bundles(script_srcs, base_root, target_host, client, limit=2):
+    """Scan high-signal same-origin JS bundles for embedded emails in SPAs (Next.js/React/Vite)."""
+    prioritized = []
+    seen = set()
+    for src in script_srcs or []:
+        clean = src.split("#", 1)[0]
+        if clean in seen:
+            continue
+        seen.add(clean)
+        s_host = (urlparse(clean).hostname or "").lower()
+        if not (s_host == base_root or s_host.endswith("." + base_root)):
+            continue
+        if _VENDOR_SCRIPT_RE.search(clean):
+            continue
+        score = 1 if _HIGH_SIGNAL_SCRIPT_RE.search(clean) else 0
+        prioritized.append((score, clean))
+
+    prioritized.sort(key=lambda x: -x[0])
+    chosen = [u for _, u in prioritized[:limit]]
+    if not chosen:
+        return []
+
+    raw_found = {}
+    for js_url in chosen:
+        text, final_u, status, _, err = await _safe_fetch(js_url, accept="application/javascript,*/*", client=client)
+        if err or status >= 400 or not text:
+            continue
+        chunk = text[:450_000]
+        for entry in extract_emails_from_text(chunk):
+            addr = entry["email"]
+            if addr not in raw_found:
+                entry["source_url"] = final_u
+                raw_found[addr] = entry
+
+    if not raw_found:
+        return []
+    return await asyncio.to_thread(
+        _enrich_and_rank_emails, list(raw_found.values()), target_host, None
+    )
+
+
 async def _sitemap_career_urls(base_url, base_root, seen_urls, client, limit=6):
-    """Discover deep career/contact/privacy URLs from /sitemap.xml when homepage lacks them."""
-    text, _, status, _, err = await _safe_fetch(
-        f"{base_url}/sitemap.xml",
-        accept="application/xml,text/xml,*/*",
+    """Discover deep career/contact/privacy URLs via robots.txt Sitemap directives or /sitemap.xml."""
+    sitemap_candidates = []
+    robots_text, _, r_status, _, r_err = await _safe_fetch(
+        f"{base_url}/robots.txt",
+        accept="text/plain,*/*",
         client=client,
     )
-    if err or status >= 400 or not text:
-        return []
+    if not r_err and r_status == 200 and robots_text:
+        for line in robots_text.splitlines():
+            if line.lower().startswith("sitemap:"):
+                sm = line.split(":", 1)[1].strip()
+                if sm.startswith(("http://", "https://")) and sm not in sitemap_candidates:
+                    sitemap_candidates.append(sm)
+
+    default_sm = f"{base_url}/sitemap.xml"
+    if default_sm not in sitemap_candidates:
+        sitemap_candidates.append(default_sm)
+
     urls = []
-    for loc in re.findall(r"<loc>\s*([^<\s]+)\s*</loc>", text, re.IGNORECASE):
-        u = loc.strip().rstrip("/")
-        u_host = (urlparse(u).hostname or "").lower()
-        if not (u_host == base_root or u_host.endswith("." + base_root)):
-            continue
-        if u in seen_urls or not _INTERESTING_LINK_RE.search(u):
-            continue
-        seen_urls.add(u)
-        urls.append(u)
+    nested_sitemaps = []
+
+    async def _parse_sitemap(sm_url, allow_nested=True):
+        text, _, status, _, err = await _safe_fetch(
+            sm_url,
+            accept="application/xml,text/xml,*/*",
+            client=client,
+        )
+        if err or status >= 400 or not text:
+            return
+        if allow_nested and "<sitemapindex" in text.lower():
+            for sm_loc in re.findall(r"<loc>\s*([^<\s]+)\s*</loc>", text, re.IGNORECASE):
+                sm_u = sm_loc.strip()
+                sm_host = (urlparse(sm_u).hostname or "").lower()
+                if sm_host == base_root or sm_host.endswith("." + base_root):
+                    nested_sitemaps.append(sm_u)
+            return
+        for loc in re.findall(r"<loc>\s*([^<\s]+)\s*</loc>", text, re.IGNORECASE):
+            u = loc.strip().rstrip("/")
+            u_host = (urlparse(u).hostname or "").lower()
+            if not (u_host == base_root or u_host.endswith("." + base_root)):
+                continue
+            if u in seen_urls or not _INTERESTING_LINK_RE.search(u):
+                continue
+            seen_urls.add(u)
+            urls.append(u)
+            if len(urls) >= limit:
+                return
+
+    for sm_url in sitemap_candidates[:2]:
         if len(urls) >= limit:
             break
+        await _parse_sitemap(sm_url, allow_nested=True)
+
+    for nested in nested_sitemaps[:2]:
+        if len(urls) >= limit:
+            break
+        await _parse_sitemap(nested, allow_nested=False)
+
     return urls
 
 
 async def find_company_contacts(domain_or_url, max_pages=8, deep=True, on_progress=None):
-    """Deep-crawl a company's domain (homepage, 2-hop career/team/contact pages, ATS boards, sitemap)."""
+    """Deep-crawl a company's domain (2-hop pages, JS bundles, subdomains, ATS probing, sitemap, cache)."""
     base_url, host, err = _normalize_domain_or_url(domain_or_url)
+    resolved_from_name = False
+    if err and (domain_or_url or "").strip() and not (domain_or_url or "").strip().startswith(("http://", "https://")):
+        resolved_dom = await resolve_company_domain(domain_or_url)
+        if resolved_dom:
+            base_url, host, err = _normalize_domain_or_url(resolved_dom)
+            resolved_from_name = err is None
+
     if err:
         return {"success": False, "needs": "company_domain", "error": err}
 
     max_pages = max(1, min(15, max_pages))
+    reg_root, slug_guess = _registrable_domain(host)
+    base_root = reg_root or host.removeprefix("www.")
+    cache_key = (base_root, max_pages, bool(deep))
+    now_ts = time.monotonic()
+    cached = _CRAWL_CACHE.get(cache_key)
+    if cached and cached[0] > now_ts:
+        if on_progress:
+            await on_progress(max_pages, max_pages, f"Loaded cached contacts for {host}.")
+        res_copy = dict(cached[1])
+        res_copy["cached"] = True
+        return res_copy
 
     async with httpx.AsyncClient(timeout=_FETCH_TIMEOUT, follow_redirects=False) as client:
         if on_progress:
@@ -751,8 +1248,8 @@ async def find_company_contacts(domain_or_url, max_pages=8, deep=True, on_progre
         all_emails = {}  # email -> entry
         ats_links = {}   # url -> entry
         wave2_candidates = []
+        collected_script_srcs = list(home.get("script_srcs") or [])
 
-        base_root = host.removeprefix("www.")
         actual_base = base_url
         if home.get("final_url"):
             p = urlparse(home["final_url"])
@@ -765,6 +1262,9 @@ async def find_company_contacts(domain_or_url, max_pages=8, deep=True, on_progre
             if not page.get("success"):
                 return
             pages_checked.append({"url": page["final_url"], "title": page.get("title"), "emails_found": len(page.get("emails") or [])})
+            for src in page.get("script_srcs") or []:
+                if src not in collected_script_srcs:
+                    collected_script_srcs.append(src)
             for e in page.get("emails") or []:
                 addr = e["email"]
                 if addr not in all_emails or (e["from_mailto"] and not all_emails[addr]["from_mailto"]):
@@ -828,21 +1328,25 @@ async def find_company_contacts(domain_or_url, max_pages=8, deep=True, on_progre
         await _fetch_batch(to_fetch, collect_hop=deep)
         used_budget = 1 + len(to_fetch)
 
-        # Wave 2 (Deep): 2nd-hop discovered links + ATS boards + sitemap fallback
+        # Wave 2 (Deep): linked ATS boards, sub-pages, careers/jobs subdomains, robots/sitemap, SPA JS bundles, direct ATS probe
         if deep and used_budget < max_pages:
             deep_targets = []
-            # Prioritize ATS job boards linked from career pages (Greenhouse / Lever / Ashby)
             for a_url in list(ats_links.keys())[:2]:
                 if a_url not in seen_urls:
                     seen_urls.add(a_url)
                     deep_targets.append(a_url)
             deep_targets.extend(wave2_candidates)
 
-            if not all_emails and len(deep_targets) < (max_pages - used_budget):
+            if not all_emails:
                 sitemap_urls = await _sitemap_career_urls(actual_base, base_root, seen_urls, client)
                 deep_targets.extend(sitemap_urls)
 
-            # Top up with remaining wave1 candidates if still budget left
+                for sub_prefix in ("careers", "jobs"):
+                    sub_url = f"https://{sub_prefix}.{base_root}"
+                    if sub_url not in seen_urls:
+                        seen_urls.add(sub_url)
+                        deep_targets.append(sub_url)
+
             for u in candidate_urls[wave1_budget:]:
                 if len(deep_targets) >= (max_pages - used_budget):
                     break
@@ -854,11 +1358,46 @@ async def find_company_contacts(domain_or_url, max_pages=8, deep=True, on_progre
                     await on_progress(
                         min(completed, total_steps),
                         total_steps,
-                        f"Deep-crawling {len(wave2_fetch)} sub-pages & ATS links on {host}...",
+                        f"Deep-crawling {len(wave2_fetch)} sub-pages, subdomains & ATS links on {host}...",
                     )
                 await _fetch_batch(wave2_fetch, collect_hop=False)
 
-    if not pages_checked:
+        # Fallback miners when HTML pages yielded zero hiring/contact emails
+        has_good_email = any(e.get("category") in ("hiring", "contact") for e in all_emails.values())
+        if deep and not has_good_email:
+            if collected_script_srcs:
+                if on_progress:
+                    await on_progress(min(completed, total_steps), total_steps, f"Mining SPA JS bundles on {host}...")
+                js_emails = await _mine_js_bundles(collected_script_srcs, base_root, host, client)
+                for e in js_emails:
+                    all_emails.setdefault(e["email"], e)
+
+            if not ats_links:
+                slug = slug_guess or base_root.split(".", 1)[0]
+                probed_ats, probed_emails = await _probe_ats_for_slug(slug, client)
+                for pa in probed_ats:
+                    ats_links.setdefault(pa["url"], pa)
+                if probed_emails:
+                    ranked_probed = await asyncio.to_thread(
+                        _enrich_and_rank_emails, probed_emails, host, None
+                    )
+                    for e in ranked_probed:
+                        all_emails.setdefault(e["email"], e)
+
+            if not any(e.get("category") in ("hiring", "contact") for e in all_emails.values()):
+                gh_slug = slug_guess or base_root.split(".", 1)[0]
+                gh_email, _ = await _fetch_github_org_contacts(gh_slug, client=client)
+                if gh_email:
+                    ranked_gh = await asyncio.to_thread(
+                        _enrich_and_rank_emails,
+                        [{"email": gh_email, "from_mailto": False, "source_url": f"https://github.com/{gh_slug}"}],
+                        host,
+                        f"https://github.com/{gh_slug}",
+                    )
+                    for e in ranked_gh:
+                        all_emails.setdefault(e["email"], e)
+
+    if not pages_checked and not ats_links and not all_emails:
         return {
             "success": False,
             "domain": host,
@@ -875,13 +1414,16 @@ async def find_company_contacts(domain_or_url, max_pages=8, deep=True, on_progre
         ),
     )
 
-    return {
+    result = {
         "success": True,
         "domain": host,
+        "resolved_from_name": resolved_from_name,
         "pages_checked": pages_checked,
         "emails": ranked,
         "ats_links": list(ats_links.values()),
     }
+    _CRAWL_CACHE[cache_key] = (time.monotonic() + _CRAWL_CACHE_TTL, result)
+    return result
 
 
 async def crawl_companies_batch(
@@ -898,6 +1440,10 @@ async def crawl_companies_batch(
 
     for item in domains_or_urls:
         base_url, host, err = _normalize_domain_or_url(item)
+        if err and (item or "").strip() and not (item or "").strip().startswith(("http://", "https://")):
+            resolved_dom = await resolve_company_domain(item)
+            if resolved_dom:
+                base_url, host, err = _normalize_domain_or_url(resolved_dom)
         if err or not host:
             unresolved.append({"input": item, "error": err or "Invalid company domain"})
             continue
