@@ -23,7 +23,7 @@ Setu serves three roles, and the role changes what a good email looks like:
 - **Sends from your actual Gmail.** Emails appear in your Sent folder; replies land in your inbox. No third-party sending domain, no deliverability penalty.
 - **Send-only by construction.** Setu requests exactly one Gmail scope: `gmail.send`. It *cannot* read your inbox — that is a missing permission, not a promise. No password is ever seen (Google OAuth) and **no token is ever stored** — the OAuth layer issues a fresh one per request.
 - **Server-side guardrails, not prompt suggestions:**
-  - Daily limit (default 80/user) and batch cap (25) to protect your Gmail reputation
+  - Daily limit (**25/day on Free**, **50/day on Pro**, resetting at UTC midnight) and batch cap (25) to protect your Gmail reputation
   - Paced sending (default 5s between emails) so a run doesn't look like a bot
   - Duplicate prevention — every send is recorded; the same address is never emailed twice
   - Resume/portfolio link verification — Setu fetches your link and rejects it if it redirects to a sign-in page, so HR never sees "Request access"
@@ -43,6 +43,9 @@ Setu serves three roles, and the role changes what a good email looks like:
 | `send_applications` | Batch send (max 25), paced with automated PDF caching and attachment. Same rules per email. |
 | `get_sent_history` | Everything already sent — what makes duplicate prevention possible. |
 | `get_my_stats` | The user's numbers at a glance — totals, companies reached, failures, quota, plan — for "show my stats". |
+| `start_outreach_goal` | Starts the apply-until-done loop. Target defaults to **5** if the user gives no number. Every send then returns `outreach_goal` (sent / remaining / next action), so the assistant keeps finding and sending until the target is met. |
+| `get_outreach_progress` | Sent vs target for the running loop. |
+| `complete_outreach_goal` | Ends the loop (goal met, user stopped, or no more companies). |
 
 ## Verified Working & Live Endpoint Proof
 

@@ -780,11 +780,13 @@ async def api_stats(request):
     storage.upsert_user(sub, identity["email"], identity.get("name"))
     user = storage.get_user(sub) or {}
     role = user.get("role") if user.get("role") in config.ROLES else None
-    plan = user.get("plan", "free")
+    plan = (user.get("plan") or "free").strip().lower()
     is_free = (plan == "free")
+    daily_limit = config.daily_limit_for(plan)
     lifetime = storage.total_sent(sub)
     stats = storage.lifetime_stats(sub)
     used_today = storage.sent_today(sub)
+    rem_today = max(0, daily_limit - used_today)
 
     try:
         sends_page = max(1, int(request.query_params.get("sends_page", request.query_params.get("page", 1))))
@@ -835,13 +837,15 @@ async def api_stats(request):
             "subscribed_at": user.get("subscribed_at"),
             "subscription_ends_at": user.get("subscription_ends_at"),
             "free_email_limit": config.FREE_DAILY_SEND_LIMIT if is_free else None,
-            "free_remaining": max(0, config.FREE_DAILY_SEND_LIMIT - used_today) if is_free else None,
+            "free_remaining": rem_today if is_free else None,
+            "pro_email_limit": config.PRO_DAILY_SEND_LIMIT,
+            "remaining_today": rem_today,
             "total_sent": lifetime,
             "total_failed": stats["total_failed"],
             "total_opens": stats["total_opens"],
             "opened_sends": stats["opened_sends"],
             "sent_last_24h": used_today,
-            "daily_limit": config.FREE_DAILY_SEND_LIMIT if is_free else None,
+            "daily_limit": daily_limit,
             "companies": stats["companies_reached"],
             "company_opens": company_opens,
             "company_opens_total": total_companies_opened,

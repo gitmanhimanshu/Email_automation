@@ -983,6 +983,28 @@ def sent_today(google_sub):
         )
     return row["n"] if row else 0
 
+def last_send_id(google_sub):
+    """Highest send id for this user (0 if none) - the baseline for a new outreach goal."""
+    with _db() as conn:
+        row = _one(conn, "SELECT MAX(id) AS m FROM sends WHERE google_sub = ?", (google_sub,))
+    return int(row["m"] or 0) if row else 0
+
+
+def sent_after(google_sub, after_id):
+    """(sends, distinct companies) for successful first-touch sends with id > after_id."""
+    with _db() as conn:
+        row = _one(
+            conn,
+            """
+            SELECT COUNT(*) AS n, COUNT(DISTINCT LOWER(COALESCE(company, to_email))) AS c
+            FROM sends
+            WHERE google_sub = ? AND success = 1 AND is_followup = 0 AND id > ?
+            """,
+            (google_sub, int(after_id)),
+        )
+    return (row["n"], row["c"]) if row else (0, 0)
+
+
 def already_contacted(google_sub, emails):
     """Returns the subset of `emails` the user has already successfully mailed."""
     if not emails:

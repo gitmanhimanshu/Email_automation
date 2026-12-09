@@ -59,13 +59,25 @@ SCOPES = [
 # Per-user guardrails. Gmail's own ceiling for a free account is roughly 500/day;
 # staying well under it protects the user's account reputation.
 MAX_PER_BATCH = 25
-# Free tier daily limit (80 emails/day). Pro tier has unlimited sends.
-FREE_DAILY_SEND_LIMIT = int(os.getenv("FREE_DAILY_SEND_LIMIT", os.getenv("DAILY_SEND_LIMIT", "80")))
+# Free tier: 25 emails/day. Pro tier: 50 emails/day (resets at UTC midnight).
+FREE_DAILY_SEND_LIMIT = int(os.getenv("FREE_DAILY_SEND_LIMIT", os.getenv("DAILY_SEND_LIMIT", "25")))
+PRO_DAILY_SEND_LIMIT = int(os.getenv("PRO_DAILY_SEND_LIMIT", "50"))
 DAILY_SEND_LIMIT = FREE_DAILY_SEND_LIMIT
 DEFAULT_DELAY_SECONDS = int(os.getenv("EMAIL_DELAY", "5"))
 
+# Outreach goal loop: when the user asks to "apply to jobs" without saying how
+# many, the assistant keeps finding + sending until this many go out.
+DEFAULT_OUTREACH_TARGET = int(os.getenv("DEFAULT_OUTREACH_TARGET", "5"))
+MAX_OUTREACH_TARGET = 50
+OUTREACH_GOAL_TTL_SECONDS = 24 * 3600
+
 # Free tier daily limit
 FREE_EMAIL_LIMIT = FREE_DAILY_SEND_LIMIT
+
+
+def daily_limit_for(plan: str | None) -> int:
+    """Return the daily email send cap for a billing plan ('free' -> 25, 'pro' -> 50)."""
+    return PRO_DAILY_SEND_LIMIT if (plan or "").strip().lower() == "pro" else FREE_DAILY_SEND_LIMIT
 
 # Who's using Setu. The role decides what link rides along with each email and
 # what the tools call it — the machinery underneath is identical.

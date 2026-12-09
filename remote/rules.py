@@ -48,18 +48,28 @@ def link_problem(user):
     return None
 
 
+def daily_limit_for(user):
+    """Return the daily email send limit for this user's plan (Free: 25/day, Pro: 50/day)."""
+    return config.daily_limit_for((user or {}).get("plan", "free"))
+
+
 def plan_problem(user, sub):
-    """Free tier daily allowance check (80 emails/day). Pro tier has unlimited sends."""
-    if (user or {}).get("plan", "free") != "free":
-        # Pro / paid plans have unlimited sends
+    """Daily allowance check (Free: 25/day, Pro: 50/day, resetting at UTC midnight)."""
+    plan = ((user or {}).get("plan") or "free").strip().lower()
+    limit = config.daily_limit_for(plan)
+    used_today = storage.sent_today(sub)
+    if used_today < limit:
         return None
 
-    used_today = storage.sent_today(sub)
-    if used_today < config.FREE_DAILY_SEND_LIMIT:
-        return None
+    if plan == "pro":
+        return (
+            f"Daily limit reached ({used_today}/{limit}). "
+            f"Pro plan allows up to {limit} emails per day (resets at UTC midnight). "
+            "Wait until tomorrow to protect your Gmail reputation."
+        )
 
     return (
-        f"Daily limit reached ({used_today}/{config.FREE_DAILY_SEND_LIMIT}). "
-        f"Free plan allows up to {config.FREE_DAILY_SEND_LIMIT} emails per day (resets at UTC midnight). "
-        f"Upgrade to Pro for unlimited emails or wait until tomorrow."
+        f"Daily limit reached ({used_today}/{limit}). "
+        f"Free plan allows up to {limit} emails per day (resets at UTC midnight). "
+        f"Upgrade to Pro ({config.PRO_DAILY_SEND_LIMIT} emails/day) or wait until tomorrow."
     )

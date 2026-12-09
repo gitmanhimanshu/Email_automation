@@ -16,7 +16,7 @@ from . import attachments, config, crawler, gmail, jobs, signals, storage, verif
 from .app import mcp
 from .identity import current_user
 from .models import Application, Candidate
-from .rules import append_link, link_problem, plan_problem, role_of
+from .rules import append_link, daily_limit_for, link_problem, plan_problem, role_of
 
 _LINK_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 
@@ -88,8 +88,10 @@ async def get_my_profile() -> dict:
 
     used_today = storage.sent_today(sub)
     lifetime = storage.total_sent(sub)
-    plan = user.get("plan", "free")
+    plan = (user.get("plan") or "free").strip().lower()
     is_free = (plan == "free")
+    daily_limit = daily_limit_for(user)
+    rem_today = max(0, daily_limit - used_today)
 
     return {
         "email": identity["email"],
@@ -115,10 +117,11 @@ async def get_my_profile() -> dict:
         "subscription_ends_at": user.get("subscription_ends_at"),
         "total_sent": lifetime,
         "free_email_limit": config.FREE_DAILY_SEND_LIMIT if is_free else None,
-        "free_remaining": max(0, config.FREE_DAILY_SEND_LIMIT - used_today) if is_free else None,
+        "free_remaining": rem_today if is_free else None,
+        "pro_email_limit": config.PRO_DAILY_SEND_LIMIT,
         "sent_last_24h": used_today,
-        "daily_limit": config.FREE_DAILY_SEND_LIMIT if is_free else None,
-        "remaining_today": max(0, config.FREE_DAILY_SEND_LIMIT - used_today) if is_free else None,
+        "daily_limit": daily_limit,
+        "remaining_today": rem_today,
         "max_per_batch": config.MAX_PER_BATCH,
         "dashboard_url": config.DASHBOARD_URL,
         "setup_needed": link_problem(user) or plan_problem(user, sub),
@@ -481,20 +484,188 @@ def _check_send_gates(user, sub):
 
     problem = plan_problem(user, sub)
     if problem:
-        return {"success": False, "error": problem, "needs": "subscription"}
-
-    if user.get("plan", "free") == "free":
-        used = storage.sent_today(sub)
-        if used >= config.FREE_DAILY_SEND_LIMIT:
-            return {
-                "success": False,
-                "error": (
-                    f"Daily limit reached ({used}/{config.FREE_DAILY_SEND_LIMIT}). "
-                    f"Free plan allows {config.FREE_DAILY_SEND_LIMIT} emails per day. "
-                    "Try tomorrow or upgrade to Pro for unlimited emails."
-                ),
-            }
+        plan = ((user or {}).get("plan") or "free").strip().lower()
+        return {
+            "success": False,
+            "error": problem,
+            "needs": "daily_limit" if plan == "pro" else "subscription",
+        }
     return None
+
+
+# --- Outreach goal loop ------------------------------------------------------
+#
+# The model decides when a turn is "done". Left alone it tends to stop after
+# finding one or two addresses. A goal stored server-side gives every send a
+# scoreboard: each send response carries `outreach_goal` with how many are
+# still owed and what to do next, so the assistant keeps looping
+# (search -> find -> verify -> draft -> send) until the target is met or a
+# hard stop (daily quota, no more candidates) is reached.
+
+_GOAL_KV = "outreach_goal"
+
+
+def _goal_target(target, user, sub):
+    """Clamp the requested target to [1, MAX] and report what quota still allows."""
+    wanted = config.DEFAULT_OUTREACH_TARGET if not target else int(target)
+    wanted = max(1, min(config.MAX_OUTREACH_TARGET, wanted))
+    quota_left = max(0, daily_limit_for(user) - storage.sent_today(sub))
+    return wanted, quota_left
+
+
+def _goal_status(sub, user=None):
+    """Progress against the active goal, or None if no goal is running."""
+    goal, _ = storage.kv_get(_GOAL_KV, sub)
+    if not goal:
+        return None
+    user = user if user is not None else (storage.get_user(sub) or {})
+    sent, companies = storage.sent_after(sub, goal.get("baseline_send_id", 0))
+    target = int(goal["target"])
+    remaining = max(0, target - sent)
+    quota_left = max(0, daily_limit_for(user) - storage.sent_today(sub))
+
+    if remaining == 0:
+        state = "complete"
+        next_action = (
+            f"Goal met: {sent}/{target} applications sent. Stop the loop, show the user "
+            "a short table (company, recipient, subject) and call complete_outreach_goal."
+        )
+    elif quota_left == 0:
+        state = "blocked_daily_limit"
+        next_action = (
+            f"Daily send limit reached with {sent}/{target} sent. Stop, tell the user how many "
+            "went out, and that the rest can continue after UTC midnight (or on Pro)."
+        )
+    else:
+        state = "in_progress"
+        next_action = (
+            f"{sent}/{target} sent - {remaining} more to go. Do NOT end your turn yet. "
+            "Continue the loop: search_jobs / find_multiple_company_emails "
+            f"(min_emails={remaining + 2}) for NEW companies not contacted yet, draft one "
+            "tailored email per company, then send_applications. Repeat until this goal "
+            "reports state='complete'."
+        )
+    return {
+        "goal_active": state == "in_progress",
+        "state": state,
+        "target": target,
+        "sent": sent,
+        "companies_reached": companies,
+        "remaining": remaining,
+        "remaining_today": quota_left,
+        "query": goal.get("query"),
+        "location": goal.get("location"),
+        "auto_send": bool(goal.get("auto_send")),
+        "started_at": goal["started_at"],
+        "next_action": next_action,
+    }
+
+
+def _with_goal(sub, user, payload):
+    status = _goal_status(sub, user)
+    if status:
+        payload["outreach_goal"] = status
+    return payload
+
+
+@mcp.tool
+async def start_outreach_goal(
+    target: int | None = None,
+    query: str = "",
+    location: str | None = None,
+    auto_send: bool = False,
+) -> dict:
+    """Start a job-application loop: keep finding and sending until `target` applications go out.
+
+    Call this as soon as the user asks you to apply to jobs or reach out to
+    companies (e.g. "apply to Python backend jobs", "find HR and apply").
+    - `target`: the number the user asked for. If the user did NOT give a
+      number, leave it empty - Setu uses the default of 5. Never pick a
+      smaller number yourself.
+    - `query` / `location`: the role and place the user wants.
+    - `auto_send`: true only if the user explicitly said to send / automate
+      without reviewing drafts.
+
+    After starting, loop until `outreach_goal.state` is "complete" (or a hard
+    stop like "blocked_daily_limit"): search_jobs -> find_multiple_company_emails
+    -> draft -> (approval unless auto_send) -> send_applications. Every send
+    response includes `outreach_goal` with how many are still remaining. Do not
+    end your turn while it says `goal_active: true` unless you have genuinely
+    run out of new companies - then say so honestly.
+    """
+    _, identity = await current_user()
+    sub = identity["sub"]
+    storage.upsert_user(sub, identity["email"], identity.get("name"))
+    user = storage.get_user(sub) or {}
+
+    denied = _check_send_gates(user, sub)
+    if denied:
+        return denied
+
+    wanted, quota_left = _goal_target(target, user, sub)
+    if quota_left == 0:
+        return {
+            "success": False,
+            "error": "Daily send limit already reached; the loop can start after UTC midnight.",
+            "needs": "daily_limit",
+        }
+    effective = min(wanted, quota_left)
+    goal = {
+        "target": effective,
+        "requested": wanted,
+        "query": (query or "").strip() or None,
+        "location": (location or "").strip() or None,
+        "auto_send": bool(auto_send),
+        "started_at": storage._now(),
+        "baseline_send_id": storage.last_send_id(sub),
+    }
+    storage.kv_put(_GOAL_KV, sub, goal, ttl_seconds=config.OUTREACH_GOAL_TTL_SECONDS)
+
+    note = None
+    if effective < wanted:
+        note = (
+            f"Only {quota_left} sends left today, so this run targets {effective} "
+            f"instead of {wanted}."
+        )
+    return {
+        "success": True,
+        "used_default_target": not target,
+        "note": note,
+        "outreach_goal": _goal_status(sub, user),
+        "loop": [
+            "1. search_jobs(query, location) for open roles",
+            "2. find_multiple_company_emails(companies=<domains>, auto_discover_query=query, "
+            "min_emails=remaining+2) - skip anyone already contacted",
+            "3. Write one tailored email per company from its real job post",
+            "4. Show drafts for approval (skip only if auto_send is true)",
+            "5. send_applications(...) - read outreach_goal in the response",
+            "6. If outreach_goal.state is 'in_progress', go back to step 1 with new companies",
+        ],
+    }
+
+
+@mcp.tool
+async def get_outreach_progress() -> dict:
+    """How far the current application loop has got: sent vs target and what to do next."""
+    _, identity = await current_user()
+    sub = identity["sub"]
+    status = _goal_status(sub)
+    if not status:
+        return {
+            "goal_active": False,
+            "message": "No outreach goal running. Call start_outreach_goal to begin one.",
+        }
+    return status
+
+
+@mcp.tool
+async def complete_outreach_goal(reason: str = "done") -> dict:
+    """End the current application loop (goal met, user said stop, or no more companies)."""
+    _, identity = await current_user()
+    sub = identity["sub"]
+    final = _goal_status(sub)
+    storage.kv_delete(_GOAL_KV, sub)
+    return {"success": True, "reason": reason, "final": final}
 
 
 async def _send_one(
@@ -717,7 +888,7 @@ async def send_application(
         3,
         f"Email sent to {to}." if result.get("success") else f"Failed to send to {to}.",
     )
-    return result
+    return _with_goal(sub, user, result)
 
 
 @mcp.tool
@@ -856,9 +1027,10 @@ async def send_applications(
     if denied:
         return denied
 
-    plan = user.get("plan", "free")
+    plan = (user.get("plan") or "free").strip().lower()
+    daily_limit = daily_limit_for(user)
     used = storage.sent_today(sub)
-    remaining = (config.FREE_DAILY_SEND_LIMIT - used) if plan == "free" else None
+    remaining = max(0, daily_limit - used)
 
     verdict = {}
     if config.VERIFY_HR_EMAILS:
@@ -903,14 +1075,17 @@ async def send_applications(
                 )
                 continue
 
-        if remaining is not None and len(sent) >= remaining:
+        succeeded_so_far = sum(1 for r in sent if r.get("success"))
+        if succeeded_so_far >= remaining:
+            limit_reason = (
+                f"Pro plan daily limit reached ({daily_limit}/day) - resets at UTC midnight"
+                if plan == "pro"
+                else f"Free plan daily limit reached ({daily_limit}/day) - upgrade to Pro for {config.PRO_DAILY_SEND_LIMIT}/day"
+            )
             skipped.append(
                 {
                     "to": application.to,
-                    "reason": (
-                        f"Free plan daily limit reached ({config.FREE_DAILY_SEND_LIMIT}/day) - "
-                        "upgrade to Pro for unlimited emails"
-                    ),
+                    "reason": limit_reason,
                 }
             )
             continue
@@ -962,15 +1137,17 @@ async def send_applications(
         total_apps,
         f"Batch complete: {succeeded} sent, {len(sent) - succeeded} failed, {len(skipped)} skipped.",
     )
-    return {
+    payload = {
         "success": True,
         "sent": succeeded,
         "failed": len(sent) - succeeded,
         "skipped": len(skipped),
         "skipped_details": skipped,
         "results": sent,
-        "remaining_today": max(0, remaining - succeeded) if remaining is not None else None,
+        "daily_limit": daily_limit,
+        "remaining_today": max(0, remaining - succeeded),
     }
+    return _with_goal(sub, user, payload)
 
 
 @mcp.tool
@@ -980,11 +1157,11 @@ async def get_sent_history(limit: int = 20) -> dict:
     sub = identity["sub"]
     storage.upsert_user(sub, identity["email"], identity.get("name"))
     user = storage.get_user(sub) or {}
-    plan = user.get("plan", "free")
+    plan = (user.get("plan") or "free").strip().lower()
     return {
         "plan": plan,
         "sent_last_24h": storage.sent_today(sub),
-        "daily_limit": config.FREE_DAILY_SEND_LIMIT if plan == "free" else None,
+        "daily_limit": daily_limit_for(user),
         "entries": storage.recent_sends(sub, limit),
     }
 
@@ -1001,8 +1178,10 @@ async def get_my_stats() -> dict:
     lifetime = storage.total_sent(sub)
     stats = storage.lifetime_stats(sub)
     used_today = storage.sent_today(sub)
-    plan = user.get("plan", "free")
+    plan = (user.get("plan") or "free").strip().lower()
     is_free = (plan == "free")
+    daily_limit = daily_limit_for(user)
+    rem_today = max(0, daily_limit - used_today)
 
     return {
         "email": identity["email"],
@@ -1014,9 +1193,10 @@ async def get_my_stats() -> dict:
         "opened_sends": stats["opened_sends"],
         "companies_reached": stats["companies_reached"],
         "sent_last_24h": used_today,
-        "daily_limit": config.FREE_DAILY_SEND_LIMIT if is_free else None,
-        "remaining_today": max(0, config.FREE_DAILY_SEND_LIMIT - used_today) if is_free else None,
-        "free_remaining": max(0, config.FREE_DAILY_SEND_LIMIT - used_today) if is_free else None,
+        "daily_limit": daily_limit,
+        "remaining_today": rem_today,
+        "free_remaining": rem_today if is_free else None,
+        "pro_email_limit": config.PRO_DAILY_SEND_LIMIT,
         "subscription_ends_at": user.get("subscription_ends_at"),
         "recent": [
             {
