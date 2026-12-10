@@ -21,7 +21,7 @@ Setu serves three roles, and the role changes what a good email looks like:
 ## Key features
 
 - **Sends from your actual Gmail.** Emails appear in your Sent folder; replies land in your inbox. No third-party sending domain, no deliverability penalty.
-- **Send-only by construction.** Setu requests exactly one Gmail scope: `gmail.send`. It *cannot* read your inbox — that is a missing permission, not a promise. No password is ever seen (Google OAuth) and **no token is ever stored** — the OAuth layer issues a fresh one per request.
+- **Send-only by construction.** Setu requests exactly one Gmail scope: `gmail.send`. It *cannot* read your inbox — that is a missing permission, not a promise. No password is ever seen (Google OAuth) and the OAuth session tokens that keep your assistant connected are **stored encrypted** (Fernet) and deleted when you delete your account (dashboard → *Delete account*, or `DELETE /api/account`).
 - **Server-side guardrails, not prompt suggestions:**
   - Daily limit (**25/day on Free**, **50/day on Pro**, resetting at UTC midnight) and batch cap (25) to protect your Gmail reputation
   - Paced sending (default 5s between emails) so a run doesn't look like a bot

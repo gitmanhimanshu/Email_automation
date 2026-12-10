@@ -12,6 +12,7 @@ from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 
 USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo"
+REVOKE_URL = "https://oauth2.googleapis.com/revoke"
 
 
 def generate_message_id(sender=None):
@@ -51,6 +52,20 @@ async def fetch_identity(access_token):
         "email": data.get("email"),
         "name": data.get("name"),
     }
+
+
+async def revoke_token(access_token):
+    """Revoke the Google grant behind this token. Best effort: True if Google accepted it.
+
+    Revoking an access token ends the user's whole grant to Setu, so any stored
+    refresh token stops working too.
+    """
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            response = await client.post(REVOKE_URL, data={"token": access_token})
+        return response.status_code == 200
+    except Exception:
+        return False
 
 
 def build_message(

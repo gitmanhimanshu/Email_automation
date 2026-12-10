@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
-from . import config, geo, gmail, storage, verify
+from . import config, geo, gmail, identity as identity_mod, oauth_store, storage, verify
 from .app import mcp
 
 _LINK_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
@@ -1062,6 +1062,63 @@ async def api_profile(request):
             "github_url": user.get("github_url"),
             "reason_for_job_change": user.get("reason_for_job_change"),
             "extra_data": _parse_extra_data(user.get("extra_data")),
+        },
+        headers=cors,
+    )
+
+
+@mcp.custom_route("/api/account", methods=["DELETE", "POST", "OPTIONS"])
+async def api_delete_account(request):
+    """Permanently delete the signed-in user's Setu account and stored data.
+
+    The caller must send {"confirm": "DELETE"} so a stray request cannot do it.
+    Deletes the user's record, saved links, uploaded files, send history and
+    stored OAuth state, then revokes the Google grant so Setu can no longer send.
+    """
+    cors = {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Headers": "Authorization, Content-Type",
+        "Access-Control-Allow-Methods": "DELETE, POST, OPTIONS",
+    }
+    if request.method == "OPTIONS":
+        return JSONResponse({}, headers=cors)
+
+    identity, denied = await _bearer_identity(request, cors)
+    if denied:
+        return denied
+
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if (body.get("confirm") or "").strip() != "DELETE":
+        return JSONResponse(
+            {"error": 'confirmation required: send {"confirm": "DELETE"}'},
+            status_code=400,
+            headers=cors,
+        )
+
+    sub = identity["sub"]
+    email = identity.get("email")
+    access_token = request.headers.get("authorization", "").split(" ", 1)[1].strip()
+
+    deleted = storage.delete_user_data(sub)
+    try:
+        deleted["oauth_records"] = await oauth_store.purge_user_oauth_state(sub, email)
+    except Exception:
+        deleted["oauth_records"] = 0
+    identity_mod.forget_user(sub)
+
+    revoked = await gmail.revoke_token(access_token)
+    return JSONResponse(
+        {
+            "success": True,
+            "deleted": deleted,
+            "google_access_revoked": revoked,
+            "note": (
+                "Emails already delivered cannot be recalled. You can also review "
+                "app access at myaccount.google.com/permissions."
+            ),
         },
         headers=cors,
     )

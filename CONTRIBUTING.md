@@ -50,9 +50,9 @@ python -m remote.test_local    # terminal 2
 2. **Guardrails live on the server.** Anything that protects the user — limits,
    dedupe, link checks — must be enforced in Python, not requested politely in
    a tool description. Tool descriptions guide the model; the server decides.
-3. **No tokens in storage.** The OAuth layer hands us a fresh access token per
-   request. Keep it that way — the database should never hold anything worth
-   stealing.
+3. **Tokens only encrypted.** The OAuth layer persists session tokens; they must
+   always go through the Fernet-encrypted store (`oauth_store.py`), never plain,
+   and must be removed by account deletion.
 4. **Keep SQL portable.** Storage runs on both SQLite and Postgres from the
    same queries (`?` placeholders, rewritten automatically). Test any schema
    change against both; migrations go in `storage.MIGRATIONS`.

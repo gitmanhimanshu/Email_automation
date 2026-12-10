@@ -3,8 +3,8 @@
 Runs on Postgres (set DATABASE_URL - Neon, Supabase, Railway PG) or on SQLite
 (the default, so local dev needs no database at all). Same API either way.
 
-Deliberately stores no Google tokens. The OAuth proxy hands us a fresh access
-token on every request, so there is nothing here worth stealing.
+Stores no Google tokens in its own tables. The OAuth proxy keeps its session
+state (including upstream tokens) in oauth_kv, encrypted by oauth_store.py.
 """
 import json
 import sqlite3
@@ -1098,6 +1098,42 @@ def delete_file(google_sub, file_id):
             _sql("DELETE FROM files WHERE id = ? AND google_sub = ?"), (file_id, google_sub)
         )
     return True
+
+
+def delete_user_data(google_sub):
+    """Permanently remove everything stored for one Google account.
+
+    Returns per-table row counts. One transaction: either all of it goes or
+    none of it does. Visitor rows are keyed by IP, not by account, so they are
+    not part of this (the privacy policy says so).
+    """
+    counts = {}
+    with _db() as conn:
+        for table in ("sends", "files", "links"):
+            counts[table] = (
+                _one(
+                    conn,
+                    f"SELECT COUNT(*) AS n FROM {table} WHERE google_sub = ?",
+                    (google_sub,),
+                )
+                or {"n": 0}
+            )["n"]
+            conn.execute(_sql(f"DELETE FROM {table} WHERE google_sub = ?"), (google_sub,))
+        # Per-user goal state lives in oauth_kv under the account id.
+        conn.execute(
+            _sql("DELETE FROM oauth_kv WHERE collection = ? AND kv_key = ?"),
+            ("outreach_goal", google_sub),
+        )
+        cur = conn.execute(_sql("DELETE FROM users WHERE google_sub = ?"), (google_sub,))
+        counts["account"] = 1 if cur.rowcount else 0
+    return counts
+
+
+def kv_keys():
+    """Every (collection, key) in oauth_kv - used to find a user's OAuth rows."""
+    with _db() as conn:
+        rows = _rows(conn, "SELECT collection, kv_key FROM oauth_kv")
+    return [(r["collection"], r["kv_key"]) for r in rows]
 
 
 def user_storage_used(google_sub):

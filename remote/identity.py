@@ -26,6 +26,12 @@ def _prune_cache(now):
         _cache.pop(oldest_key, None)
 
 
+def forget_user(sub):
+    """Drop cached identities for an account (used after deletion)."""
+    for k in [k for k, v in _cache.items() if v["identity"].get("sub") == sub]:
+        _cache.pop(k, None)
+
+
 async def current_user():
     """(access_token, identity) for the signed-in user, upserted into storage."""
     token = get_access_token()

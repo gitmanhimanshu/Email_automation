@@ -84,3 +84,31 @@ def build_oauth_storage():
         return FernetEncryptionWrapper(key_value=raw_store, fernet=Fernet(fernet_key))
     except Exception:
         return raw_store
+
+
+async def purge_user_oauth_state(sub, email):
+    """Delete OAuth rows (registrations, codes, upstream tokens) tied to this account.
+
+    The rows are encrypted and keyed by opaque ids, so the only way to know
+    whose they are is to decrypt each one and look for the account id or email.
+    Best effort and bounded: it scans the table once. Returns how many it removed.
+    """
+    store = build_oauth_storage()
+    needles = [n for n in (sub, (email or "").lower()) if n]
+    if not needles:
+        return 0
+    removed = 0
+    for collection, key in await asyncio.to_thread(storage.kv_keys):
+        if collection == "outreach_goal":
+            continue
+        try:
+            value = await store.get(key, collection=collection)
+        except Exception:
+            continue
+        if not value:
+            continue
+        blob = repr(value).lower()
+        if any(n.lower() in blob for n in needles):
+            if await store.delete(key, collection=collection):
+                removed += 1
+    return removed
