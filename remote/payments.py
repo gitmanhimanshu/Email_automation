@@ -10,11 +10,17 @@ Flow:
      HMAC-SHA256(order_id + "|" + payment_id, KEY_SECRET) and only if it matches
      does it upgrade the account.
 
+A webhook (POST /api/razorpay-webhook) is the safety net: if the user pays and
+closes the tab before step 3, Razorpay tells the server directly and the same
+upgrade is applied. Both paths share one function, so a payment is applied once.
+
 KEY_SECRET never leaves the server. Orders are remembered in the existing
 oauth_kv table (collection "razorpay_order"), so no new table is needed.
 """
+import asyncio
 import hashlib
 import hmac
+import json
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -27,7 +33,12 @@ from .web import _bearer_identity
 
 ORDERS_URL = "https://api.razorpay.com/v1/orders"
 _ORDER_KV = "razorpay_order"
-_ORDER_TTL_SECONDS = 24 * 3600  # an unpaid order is forgotten after a day
+# An unpaid order is remembered for a week, long enough for the webhook to
+# still find it if a payment completes late.
+_ORDER_TTL_SECONDS = 7 * 24 * 3600
+# One process applies one payment at a time, so verify and the webhook racing
+# each other cannot both extend the plan.
+_APPLY_LOCK = asyncio.Lock()
 MIN_AMOUNT_PAISE = 100
 
 _CORS = {
@@ -71,6 +82,45 @@ def _plan_window(user, now):
         subscribed_at or now.isoformat(timespec="seconds"),
         (start + timedelta(days=config.PRO_PERIOD_DAYS)).isoformat(timespec="seconds"),
     )
+
+
+async def apply_paid_order(sub, order_id, payment_id):
+    """Upgrade `sub` for a paid order, exactly once. Returns a result dict.
+
+    Safe to call from both /api/verify-payment and the webhook: whichever comes
+    second sees status "paid" and changes nothing.
+    """
+    async with _APPLY_LOCK:
+        order, _ = storage.kv_get(_ORDER_KV, order_id)
+        if not order or order.get("sub") != sub:
+            return {"applied": False, "reason": "unknown_order"}
+
+        if order.get("status") == "paid":
+            user = storage.get_user(sub) or {}
+            return {
+                "applied": False,
+                "already_applied": True,
+                "plan": user.get("plan"),
+                "subscription_ends_at": user.get("subscription_ends_at"),
+            }
+
+        now = datetime.now(timezone.utc)
+        user = storage.get_user(sub) or {}
+        subscribed_at, ends_at = _plan_window(user, now)
+        storage.set_plan(sub, "pro", subscribed_at=subscribed_at, subscription_ends_at=ends_at)
+        # Kept without an expiry: it is the record that this payment was applied.
+        storage.kv_put(
+            _ORDER_KV,
+            order_id,
+            {
+                **order,
+                "status": "paid",
+                "payment_id": payment_id,
+                "paid_at": now.isoformat(timespec="seconds"),
+            },
+        )
+    identity_mod.forget_user(sub)
+    return {"applied": True, "plan": "pro", "subscription_ends_at": ends_at}
 
 
 @mcp.custom_route("/api/create-order", methods=["POST", "OPTIONS"])
@@ -179,29 +229,21 @@ async def api_verify_payment(request):
     if not hmac.compare_digest(expected, signature):
         return _json({"error": "Payment signature mismatch. Nothing was charged to your plan."}, 400)
 
-    if order.get("status") == "paid":
-        # Same payment verified twice (retry, double click): do not extend again.
-        user = storage.get_user(sub) or {}
+    result = await apply_paid_order(sub, order_id, payment_id)
+    if result.get("already_applied"):
+        # Same payment verified twice (retry, double click, or the webhook got
+        # there first): report success without extending again.
         return _json(
             {
                 "success": True,
                 "already_applied": True,
-                "plan": user.get("plan"),
-                "subscription_ends_at": user.get("subscription_ends_at"),
+                "plan": result.get("plan"),
+                "subscription_ends_at": result.get("subscription_ends_at"),
             }
         )
-
-    now = datetime.now(timezone.utc)
-    user = storage.get_user(sub) or {}
-    subscribed_at, ends_at = _plan_window(user, now)
-    storage.set_plan(sub, "pro", subscribed_at=subscribed_at, subscription_ends_at=ends_at)
-    # Kept without an expiry: it is the record that this payment was applied.
-    storage.kv_put(
-        _ORDER_KV,
-        order_id,
-        {**order, "status": "paid", "payment_id": payment_id, "paid_at": now.isoformat(timespec="seconds")},
-    )
-    identity_mod.forget_user(sub)
+    if not result.get("applied"):
+        return _json({"error": "Unknown order."}, 400)
+    ends_at = result["subscription_ends_at"]
 
     return _json(
         {
@@ -209,5 +251,69 @@ async def api_verify_payment(request):
             "plan": "pro",
             "subscription_ends_at": ends_at,
             "payment_id": payment_id,
+        }
+    )
+
+
+def _webhook_signature_ok(raw_body: bytes, header: str) -> bool:
+    """Razorpay signs the raw request body with HMAC-SHA256 using the webhook secret."""
+    expected = hmac.new(
+        config.RAZORPAY_WEBHOOK_SECRET.encode("utf-8"), raw_body, hashlib.sha256
+    ).hexdigest()
+    return hmac.compare_digest(expected, (header or "").strip())
+
+
+@mcp.custom_route("/api/razorpay-webhook", methods=["POST"])
+async def api_razorpay_webhook(request):
+    """Razorpay -> Setu. Applies a captured payment even if the browser never reported it.
+
+    Configure in Razorpay Dashboard -> Settings -> Webhooks:
+      URL     https://<your-api-domain>/api/razorpay-webhook
+      Events  payment.captured, order.paid
+      Secret  the value of RAZORPAY_WEBHOOK_SECRET
+
+    Answers 200 for anything it deliberately ignores so Razorpay does not retry
+    it forever; 400 only for a bad signature or an unreadable body.
+    """
+    if not config.RAZORPAY_WEBHOOK_SECRET:
+        return JSONResponse({"error": "Webhook is not configured."}, status_code=503)
+
+    raw = await request.body()
+    if not _webhook_signature_ok(raw, request.headers.get("x-razorpay-signature", "")):
+        return JSONResponse({"error": "Invalid signature."}, status_code=400)
+
+    try:
+        event = json.loads(raw)
+    except Exception:
+        return JSONResponse({"error": "Invalid JSON."}, status_code=400)
+
+    name = event.get("event")
+    if name not in ("payment.captured", "order.paid"):
+        return JSONResponse({"status": "ignored", "event": name})
+
+    entities = (event.get("payload") or {})
+    payment = ((entities.get("payment") or {}).get("entity")) or {}
+    order_entity = ((entities.get("order") or {}).get("entity")) or {}
+    order_id = payment.get("order_id") or order_entity.get("id")
+    payment_id = payment.get("id")
+    if not (order_id and payment_id):
+        return JSONResponse({"status": "ignored", "reason": "missing ids"})
+
+    order, _ = storage.kv_get(_ORDER_KV, order_id)
+    if not order:
+        # Not one of ours (or forgotten). Acknowledge so it is not retried.
+        return JSONResponse({"status": "ignored", "reason": "unknown order"})
+
+    if payment.get("status") not in (None, "captured"):
+        return JSONResponse({"status": "ignored", "reason": "payment not captured"})
+    # The amount paid must be the amount we asked for.
+    if int(payment.get("amount") or order.get("amount") or 0) != int(order.get("amount") or 0):
+        return JSONResponse({"status": "ignored", "reason": "amount mismatch"})
+
+    result = await apply_paid_order(order["sub"], order_id, payment_id)
+    return JSONResponse(
+        {
+            "status": "applied" if result.get("applied") else "already_applied",
+            "order_id": order_id,
         }
     )

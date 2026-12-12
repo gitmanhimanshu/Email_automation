@@ -90,6 +90,11 @@ PRO_CURRENCY = os.getenv("PRO_CURRENCY", "INR").strip().upper() or "INR"
 PRO_PERIOD_DAYS = int(os.getenv("PRO_PERIOD_DAYS", "30"))
 
 
+# Set in Razorpay Dashboard -> Settings -> Webhooks (any string you choose).
+# Different from the API key secret. Unset = the webhook endpoint refuses calls.
+RAZORPAY_WEBHOOK_SECRET = os.getenv("RAZORPAY_WEBHOOK_SECRET", "").strip()
+
+
 def payments_enabled() -> bool:
     return bool(RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET)
 

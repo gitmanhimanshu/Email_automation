@@ -364,3 +364,23 @@ ZeroBounce/NeverBounce jaisi paid API chahiye. Isliye published `careers@` /
 - [Restricted scope verification (CASA)](https://developers.google.com/identity/protocols/oauth2/production-readiness/restricted-scope-verification)
 - [Unverified apps & the 100-user cap](https://support.google.com/cloud/answer/7454865?hl=en)
 - [FastMCP Google OAuth](https://gofastmcp.com/integrations/google)
+
+---
+
+## Payments (Razorpay) and the webhook
+
+Pro is bought from the dashboard (`/api/create-order` -> Razorpay checkout ->
+`/api/verify-payment`). The price is set on the server (`PRO_PRICE_PAISE`).
+
+**Webhook (safety net).** If someone pays and closes the tab before the browser
+reports back, Razorpay calls `POST /api/razorpay-webhook` and Setu applies the
+same upgrade. Both paths share one function, so a payment is applied only once.
+
+1. Razorpay Dashboard -> Settings -> Webhooks -> Add new webhook
+   - URL: `https://<your-api-domain>/api/razorpay-webhook`
+   - Secret: any long random string (not the API key secret)
+   - Events: `payment.captured` and `order.paid`
+2. Put the same secret in the server environment as `RAZORPAY_WEBHOOK_SECRET`.
+3. Test and Live mode have separate webhooks and keys; set up each.
+
+Unset, the endpoint answers 503 and the normal checkout flow still works.
