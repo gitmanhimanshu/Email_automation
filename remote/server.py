@@ -10,6 +10,7 @@ This module is only the entry point. The pieces:
     tools.py     the MCP tools the assistant calls
     web.py       public HTTP routes (/health, /api/stats, /api/visit)
     admin.py     the admin panel API (/admin/api/*)
+    payments.py  Razorpay checkout (/api/create-order, /api/verify-payment)
     rules.py     the send gates (role, link, plan)
     identity.py  access token -> Google identity
     storage.py   users, sends, visitors (SQLite or Postgres)
@@ -18,7 +19,7 @@ Run locally:  python -m remote.server
 """
 import inspect
 
-from . import admin, tools, web  # noqa: F401  (importing registers their routes/tools)
+from . import admin, payments, tools, web  # noqa: F401  (importing registers their routes/tools)
 from . import config
 from .app import mcp  # noqa: F401  (re-exported: `from remote.server import mcp` still works)
 

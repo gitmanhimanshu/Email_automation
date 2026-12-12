@@ -79,6 +79,21 @@ def daily_limit_for(plan: str | None) -> int:
     """Return the daily email send cap for a billing plan ('free' -> 25, 'pro' -> 50)."""
     return PRO_DAILY_SEND_LIMIT if (plan or "").strip().lower() == "pro" else FREE_DAILY_SEND_LIMIT
 
+# Razorpay (Pro plan checkout). The secret stays on the server; only the key id
+# (public by design) is ever sent to the browser. Leave unset to disable payments.
+RAZORPAY_KEY_ID = os.getenv("RAZORPAY_KEY_ID", "").strip()
+RAZORPAY_KEY_SECRET = os.getenv("RAZORPAY_KEY_SECRET", "").strip()
+# The price is decided here, never by the browser. Amount is in the smallest
+# currency unit (paise for INR); Razorpay's minimum is 100.
+PRO_PRICE_PAISE = int(os.getenv("PRO_PRICE_PAISE", "49900"))
+PRO_CURRENCY = os.getenv("PRO_CURRENCY", "INR").strip().upper() or "INR"
+PRO_PERIOD_DAYS = int(os.getenv("PRO_PERIOD_DAYS", "30"))
+
+
+def payments_enabled() -> bool:
+    return bool(RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET)
+
+
 # Who's using Setu. The role decides what link rides along with each email and
 # what the tools call it — the machinery underneath is identical.
 ROLES = {

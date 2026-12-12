@@ -379,7 +379,28 @@ def get_user(google_sub):
                 row["metadata"] = {}
         elif not isinstance(raw_meta, dict):
             row["metadata"] = {}
+        _apply_plan_expiry(row)
     return row
+
+
+def _apply_plan_expiry(row):
+    """A paid plan with an end date that has passed is treated as Free.
+
+    A Pro row with no end date (set by hand by an admin) stays Pro. The stored
+    row is left alone; only what callers see changes, so renewing just extends
+    the date.
+    """
+    ends = row.get("subscription_ends_at")
+    if (row.get("plan") or "free").strip().lower() == "free" or not ends:
+        return
+    try:
+        end_dt = datetime.fromisoformat(str(ends).replace("Z", "+00:00"))
+        if end_dt.tzinfo is None:
+            end_dt = end_dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return
+    if end_dt <= datetime.now(timezone.utc):
+        row["plan"] = "free"
 
 
 def set_user_metadata(google_sub, metadata, merge=True):
