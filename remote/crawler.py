@@ -29,7 +29,7 @@ try:
 except ImportError:  # pragma: no cover
     tldextract = None
 
-from . import verify
+from . import deepcrawl, verify
 
 _USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -78,7 +78,7 @@ _HIRING_PREFIXES = (
 )
 
 _CONTACT_PREFIXES = (
-    "founder", "founders", "hello", "hi", "team", "contact", "info",
+    "founder", "founders", "hello", "hi", "hey", "team", "contact", "info",
     "connect", "office", "inquiry", "inquiries",
 )
 
@@ -261,13 +261,18 @@ def _is_walled_portal(url):
     return any(host == d or host.endswith("." + d) for d in _WALLED_PORTALS)
 
 
-async def _safe_fetch(
+async def _safe_fetch_raw(
     url,
     *,
     accept="text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
     client=None,
+    max_bytes=_MAX_BYTES,
 ):
-    """Fetch a public URL following redirects safely, checking SSRF on every hop."""
+    """Fetch a public URL following redirects safely, checking SSRF on every hop.
+
+    Returns (raw_bytes, final_url, status, headers, error). The body is cut at
+    `max_bytes`. Binary-safe, so PDFs and gzipped sitemaps can use it too.
+    """
     current = url
     headers = {
         "User-Agent": _USER_AGENT,
@@ -297,19 +302,8 @@ async def _safe_fetch(
             raw = getattr(resp, "content", b"")
             if not isinstance(raw, (bytes, bytearray)):
                 return None, safe_url, 0, {}, "Invalid non-bytes HTTP response."
-            raw = raw[:_MAX_BYTES]
             hdrs = getattr(resp, "headers", None) or {}
-            content_type = hdrs.get("content-type", "") if hasattr(hdrs, "get") else ""
-            if not isinstance(content_type, str):
-                content_type = ""
-            charset = "utf-8"
-            if "charset=" in content_type.lower():
-                charset = content_type.lower().split("charset=", 1)[1].split(";")[0].strip() or "utf-8"
-            try:
-                text = raw.decode(charset, errors="replace")
-            except LookupError:
-                text = raw.decode("utf-8", errors="replace")
-            return text, str(resp.url), resp.status_code, dict(hdrs) if hasattr(hdrs, "items") else {}, None
+            return bytes(raw[:max_bytes]), str(resp.url), resp.status_code, dict(hdrs) if hasattr(hdrs, "items") else {}, None
 
         return None, current, 0, {}, "Too many redirects."
 
@@ -318,6 +312,29 @@ async def _safe_fetch(
 
     async with httpx.AsyncClient(timeout=_FETCH_TIMEOUT, follow_redirects=False) as own_client:
         return await _run(own_client)
+
+
+async def _safe_fetch(
+    url,
+    *,
+    accept="text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+    client=None,
+):
+    """Like _safe_fetch_raw, but decodes the body to text using the response charset."""
+    raw, final_url, status, hdrs, err = await _safe_fetch_raw(url, accept=accept, client=client)
+    if err:
+        return None, final_url, status, hdrs, err
+    content_type = hdrs.get("content-type", "") if hasattr(hdrs, "get") else ""
+    if not isinstance(content_type, str):
+        content_type = ""
+    charset = "utf-8"
+    if "charset=" in content_type.lower():
+        charset = content_type.lower().split("charset=", 1)[1].split(";")[0].strip() or "utf-8"
+    try:
+        text = raw.decode(charset, errors="replace")
+    except LookupError:
+        text = raw.decode("utf-8", errors="replace")
+    return text, final_url, status, hdrs, None
 
 
 class _PageParser(HTMLParser):
@@ -576,6 +593,8 @@ def _clean_email(candidate):
         return None
     if local in _NOISE_LOCAL_PARTS:
         return None
+    if re.fullmatch(r"[0-9a-f]{16,}", local):  # tracking/error-reporting keys (Sentry DSNs etc.), not mailboxes
+        return None
     return lower
 
 
@@ -613,6 +632,19 @@ def extract_emails_from_text(text, mailto_list=None):
         except Exception:
             continue
         cleaned = _clean_email(decoded_b64.removeprefix("mailto:"))
+        if cleaned and cleaned not in found:
+            found[cleaned] = {"email": cleaned, "from_mailto": False}
+
+    # Harder obfuscations: "{at}", full-width @, \\u0040, "name at host dot com",
+    # String.fromCharCode(...) and backwards text.
+    normalized = deepcrawl.normalize_obfuscation(decoded_text)
+    if normalized != decoded_text:
+        for match in _EMAIL_RE.finditer(normalized):
+            cleaned = _clean_email(match.group(1))
+            if cleaned and cleaned not in found:
+                found[cleaned] = {"email": cleaned, "from_mailto": False}
+    for hidden in deepcrawl.decode_hidden_emails(decoded_text):
+        cleaned = _clean_email(hidden)
         if cleaned and cleaned not in found:
             found[cleaned] = {"email": cleaned, "from_mailto": False}
 
@@ -701,7 +733,11 @@ def _extract_ats_links(links):
         if provider and clean_href not in seen:
             seen.add(clean_href)
             ats.append({"provider": provider, "url": clean_href, "label": label or provider})
-        elif _INTERESTING_LINK_RE.search(clean_href + " " + label) and clean_href not in seen_career:
+        elif (
+            not parsed.path.lower().endswith(_IGNORED_EXTENSIONS)  # PDFs go through deepcrawl.mine_pdfs
+            and _INTERESTING_LINK_RE.search(clean_href + " " + label)
+            and clean_href not in seen_career
+        ):
             seen_career.add(clean_href)
             career_links.append({"url": clean_href, "label": label})
 
@@ -946,6 +982,7 @@ async def scrape_page(url, max_chars=8000, client=None, on_progress=None):
             parsed_links,
         ) = _parse_html_document(body or "", final_url)
         ats_links, career_links = _extract_ats_links(parsed_links)
+        pdf_links = deepcrawl.select_pdf_links(parsed_links)
     else:
         title = ""
         description = ""
@@ -954,6 +991,7 @@ async def scrape_page(url, max_chars=8000, client=None, on_progress=None):
         script_srcs = []
         mailto_list = []
         ats_links, career_links = [], []
+        pdf_links = []
 
     raw_emails = extract_emails_from_text(
         f"{clean_text}\n{script_text}" if script_text else clean_text,
@@ -986,6 +1024,7 @@ async def scrape_page(url, max_chars=8000, client=None, on_progress=None):
         "emails": ranked_emails,
         "ats_links": ats_links,
         "career_links": career_links,
+        "pdf_links": pdf_links,
         "script_srcs": script_srcs[:12],
         "text": clean_text[: max(500, min(20000, max_chars))],
         "truncated": len(clean_text) > max(500, min(20000, max_chars)),
@@ -1206,7 +1245,7 @@ async def _sitemap_career_urls(base_url, base_root, seen_urls, client, limit=6):
     return urls
 
 
-async def find_company_contacts(domain_or_url, max_pages=8, deep=True, on_progress=None):
+async def find_company_contacts(domain_or_url, max_pages=8, deep=True, on_progress=None, exhaustive=False):
     """Deep-crawl a company's domain (2-hop pages, JS bundles, subdomains, ATS probing, sitemap, cache)."""
     base_url, host, err = _normalize_domain_or_url(domain_or_url)
     resolved_from_name = False
@@ -1222,7 +1261,7 @@ async def find_company_contacts(domain_or_url, max_pages=8, deep=True, on_progre
     max_pages = max(1, min(15, max_pages))
     reg_root, slug_guess = _registrable_domain(host)
     base_root = reg_root or host.removeprefix("www.")
-    cache_key = (base_root, max_pages, bool(deep))
+    cache_key = (base_root, max_pages, bool(deep), bool(exhaustive))
     now_ts = time.monotonic()
     cached = _CRAWL_CACHE.get(cache_key)
     if cached and cached[0] > now_ts:
@@ -1247,6 +1286,8 @@ async def find_company_contacts(domain_or_url, max_pages=8, deep=True, on_progre
         pages_checked = []
         all_emails = {}  # email -> entry
         ats_links = {}   # url -> entry
+        pdf_links_all = {}  # url -> {url, label}
+        exhaustive_log = []
         wave2_candidates = []
         collected_script_srcs = list(home.get("script_srcs") or [])
 
@@ -1271,6 +1312,8 @@ async def find_company_contacts(domain_or_url, max_pages=8, deep=True, on_progre
                     all_emails[addr] = e
             for a in page.get("ats_links") or []:
                 ats_links[a["url"]] = a
+            for pl in page.get("pdf_links") or []:
+                pdf_links_all.setdefault(pl["url"], pl)
             if collect_second_hop:
                 for cl in page.get("career_links") or []:
                     u = cl["url"].rstrip("/")
@@ -1397,6 +1440,84 @@ async def find_company_contacts(domain_or_url, max_pages=8, deep=True, on_progre
                     for e in ranked_gh:
                         all_emails.setdefault(e["email"], e)
 
+        # Exhaustive mode: slower, wider sources, only if still nothing usable.
+        def _good_count():
+            return sum(1 for e in all_emails.values() if e.get("category") in ("hiring", "contact"))
+
+        if exhaustive and deep and _good_count() == 0:
+            async def _exhaustive_stage():
+                async def _step(name, work):
+                    if _good_count() > 0:
+                        return
+                    before = len(all_emails)
+                    if on_progress:
+                        await on_progress(min(completed, total_steps), total_steps, f"Exhaustive crawl: {name} on {host}...")
+                    try:
+                        await work()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        pass
+                    exhaustive_log.append({"source": name, "new_emails": len(all_emails) - before})
+
+                async def _paths():
+                    urls = deepcrawl.extended_paths(actual_base, seen_urls, limit=14)
+                    await _fetch_batch(urls, collect_hop=False)
+
+                async def _subdomains():
+                    try:
+                        hosts = await ct_task
+                    except Exception:
+                        hosts = []
+                    for h in hosts:
+                        seen_urls.add(h.rstrip("/"))
+                    mark = len(wave2_candidates)
+                    await _fetch_batch(hosts, collect_hop=True)
+                    follow = wave2_candidates[mark:][:6]
+                    if follow:
+                        await _fetch_batch(follow, collect_hop=False)
+
+                async def _sitemaps():
+                    urls = await deepcrawl.deep_sitemap_urls(actual_base, base_root, seen_urls, client, limit=10)
+                    await _fetch_batch(urls, collect_hop=False)
+
+                async def _pdfs():
+                    entries, checked = await deepcrawl.mine_pdfs(
+                        list(pdf_links_all.values()), base_root, host, client
+                    )
+                    pages_checked.extend(checked)
+                    for e in entries:
+                        all_emails.setdefault(e["email"], e)
+
+                async def _wayback():
+                    try:
+                        entries, checked = await wb_task
+                    except Exception:
+                        entries, checked = [], []
+                    pages_checked.extend(checked)
+                    for e in entries:
+                        all_emails.setdefault(e["email"], e)
+
+                # crt.sh and the Internet Archive are slow public APIs (often 10s+),
+                # so start both now and let them run while the cheap steps go first.
+                ct_task = asyncio.ensure_future(deepcrawl.discover_subdomains(base_root, client))
+                wb_task = asyncio.ensure_future(deepcrawl.mine_wayback(host, base_root, host, client))
+                try:
+                    await _step("extra career/contact paths", _paths)
+                    await _step("subdomains (CT logs + DNS)", _subdomains)
+                    await _step("deep sitemaps", _sitemaps)
+                    await _step("PDF documents", _pdfs)
+                    await _step("web archive", _wayback)
+                finally:
+                    for bg in (ct_task, wb_task):
+                        if not bg.done():
+                            bg.cancel()
+
+            try:
+                await asyncio.wait_for(_exhaustive_stage(), timeout=deepcrawl.EXHAUSTIVE_TIMEOUT_S)
+            except asyncio.TimeoutError:
+                exhaustive_log.append({"source": "timeout", "new_emails": 0})
+
     if not pages_checked and not ats_links and not all_emails:
         return {
             "success": False,
@@ -1421,6 +1542,8 @@ async def find_company_contacts(domain_or_url, max_pages=8, deep=True, on_progre
         "pages_checked": pages_checked,
         "emails": ranked,
         "ats_links": list(ats_links.values()),
+        "exhaustive": bool(exhaustive),
+        "exhaustive_sources": exhaustive_log,
     }
     _CRAWL_CACHE[cache_key] = (time.monotonic() + _CRAWL_CACHE_TTL, result)
     return result
@@ -1432,6 +1555,7 @@ async def crawl_companies_batch(
     max_concurrency=4,
     time_budget_s=60.0,
     on_progress=None,
+    exhaustive=False,
 ):
     """Deep-crawl multiple company domains concurrently with a wall-clock budget."""
     targets = []
@@ -1466,7 +1590,9 @@ async def crawl_companies_batch(
         async with sem:
             if time.monotonic() - started >= time_budget_s:
                 return {"domain": host, "input": orig_input, "success": False, "error": "Time budget reached"}
-            res = await find_company_contacts(url, max_pages=max_pages_per_company, deep=True)
+            res = await find_company_contacts(
+                url, max_pages=max_pages_per_company, deep=True, exhaustive=exhaustive
+            )
         done += 1
         if on_progress:
             await on_progress(

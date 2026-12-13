@@ -43,6 +43,7 @@ Setu serves three roles, and the role changes what a good email looks like:
 | `send_applications` | Batch send (max 25), paced with automated PDF caching and attachment. Same rules per email. |
 | `get_sent_history` | Everything already sent — what makes duplicate prevention possible. |
 | `get_my_stats` | The user's numbers at a glance — totals, companies reached, failures, quota, plan — for "show my stats". |
+| `find_company_emails` / `find_multiple_company_emails` | Crawl company sites for published HR addresses (each with its source URL, MX-checked, never guessed). `exhaustive=true` adds Certificate-Transparency subdomains, ~40 extra career/contact paths, gzipped sitemaps, job-description PDFs and archived copies; archive-sourced addresses are flagged `archived`. |
 | `start_outreach_goal` | Starts the apply-until-done loop. Target defaults to **5** if the user gives no number. Every send then returns `outreach_goal` (sent / remaining / next action), so the assistant keeps finding and sending until the target is met. |
 | `get_outreach_progress` | Sent vs target for the running loop. |
 | `complete_outreach_goal` | Ends the loop (goal met, user stopped, or no more companies). |

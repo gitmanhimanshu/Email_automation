@@ -9,6 +9,9 @@ beautifulsoup4>=4.12.0
 lxml>=5.0.0
 tldextract>=5.1.0
 
+# Exhaustive crawl: reads job-description / policy PDFs (optional at runtime).
+pypdf>=4.0.0
+
 # Starlette needs this to parse multipart form data — without it the file
 # upload route raises at request.form() rather than at import, so it fails
 # only in production. Pinned in explicitly for that reason.

@@ -1384,6 +1384,7 @@ async def scrape_careers_page(
 async def find_company_emails(
     company_domain: str = "",
     max_pages: int = 8,
+    exhaustive: bool = False,
     ctx: Context | None = None,
 ) -> dict:
     """Built-in deep email finder: crawl a company's name, domain, or URL for HR/hiring contacts.
@@ -1401,6 +1402,14 @@ async def find_company_emails(
 
     Returns ranked email addresses with exact `source_url` citations, MX
     verification status, `already_contacted` flags, and any ATS links found.
+
+    Set `exhaustive=True` when the normal crawl finds no hiring/contact
+    address. It then also tries Certificate-Transparency subdomains
+    (careers./jobs./join.), ~40 extra career/contact paths (incl. /career,
+    /vacancies and German/Spanish/French pages), gzipped sitemaps, job-
+    description PDFs, and archived copies of the site. Slower (up to ~30s per
+    company). Emails with `archived: true` came from an old snapshot and may
+    no longer be live: show them to the user and prefer live ones.
     """
     _, identity = await current_user()
     sub = identity["sub"]
@@ -1410,7 +1419,7 @@ async def find_company_emails(
         await _report(ctx, done, total, msg)
 
     result = await crawler.find_company_contacts(
-        company_domain, max_pages=max_pages, deep=True, on_progress=_on_progress
+        company_domain, max_pages=max_pages, deep=True, on_progress=_on_progress, exhaustive=exhaustive
     )
     if result.get("success") and result.get("emails"):
         _annotate_contacted(sub, result["emails"])
@@ -1439,6 +1448,7 @@ async def find_multiple_company_emails(
     max_pages_per_company: int = 8,
     max_companies: int = 12,
     include_already_contacted: bool = False,
+    exhaustive: bool = True,
     ctx: Context | None = None,
 ) -> dict:
     """Deep-crawl multiple companies in a loop until at least `min_emails` (default 5) verified HR/hiring emails are found.
@@ -1453,6 +1463,10 @@ async def find_multiple_company_emails(
       automatically loops through companies from live job boards (`search_jobs`)
       and deep-crawls them wave by wave until at least `min_emails` verified,
       not-yet-contacted emails are gathered (staying within safe HTTP timeouts).
+    - `exhaustive` (default true): if the target is still not met, a rescue pass
+      re-crawls up to 4 companies that gave nothing, using the slower sources
+      (CT-log subdomains, extra paths, gz sitemaps, PDFs, web archive). Emails
+      flagged `archived: true` come from old snapshots; show them to the user.
     """
     _, identity = await current_user()
     sub = identity["sub"]
@@ -1498,6 +1512,8 @@ async def find_multiple_company_emails(
                 "mx_ok": bool(raw.get("mx_ok")),
                 "mx_detail": raw.get("mx_detail") or "",
                 "already_contacted": bool(raw.get("already_contacted")),
+                "archived": bool(raw.get("archived")),
+                "source_type": raw.get("source_type"),
                 "source_url": raw.get("source_url"),
                 "job_title": job_title or raw.get("job_title"),
             }
@@ -1628,6 +1644,50 @@ async def find_multiple_company_emails(
             )
             _record_company_results(batch_res)
 
+    rescue_info = None
+    if exhaustive and _usable_count() < target_min and (time.monotonic() - started) < budget_s - 10:
+        empty_domains = [
+            r["domain"]
+            for r in company_reports
+            if r.get("success") and not r.get("emails_found") and r.get("domain")
+        ][:4]
+        if empty_domains:
+            await _report(
+                ctx,
+                _usable_count(),
+                target_min,
+                f"Only {_usable_count()}/{target_min} so far. Exhaustive rescue crawl of {len(empty_domains)} company site(s) "
+                "(subdomains, extra paths, sitemaps, PDFs, web archive)...",
+            )
+            before = _usable_count()
+            rescue_res, _ = await crawler.crawl_companies_batch(
+                empty_domains,
+                max_pages_per_company=max_pages_per_company,
+                max_concurrency=4,
+                time_budget_s=max(10.0, min(45.0, budget_s - (time.monotonic() - started))),
+                on_progress=_on_progress,
+                exhaustive=True,
+            )
+            for res in rescue_res:
+                dom = (res.get("domain") or "").lower().removeprefix("www.")
+                meta = domain_job_meta.get(dom, {})
+                emails = res.get("emails") or []
+                _ingest_entries(
+                    emails,
+                    company_name=meta.get("company") or res.get("input") or dom,
+                    domain=dom,
+                    job_title=meta.get("title"),
+                )
+                for rep in company_reports:
+                    if (rep.get("domain") or "").removeprefix("www.") == dom:
+                        rep["emails_found"] = len(emails)
+                        rep["pages_checked"] = len(res.get("pages_checked") or [])
+                        rep["exhaustive_sources"] = res.get("exhaustive_sources") or []
+            rescue_info = {
+                "companies_retried": len(empty_domains),
+                "new_usable_emails": max(0, _usable_count() - before),
+            }
+
     cat_rank = {"hiring": 0, "contact": 1, "other": 2}
     all_found = sorted(
         collected.values(),
@@ -1673,6 +1733,7 @@ async def find_multiple_company_emails(
         "emails": usable_list if not include_already_contacted else all_found,
         "all_emails": all_found,
         "unresolved_inputs": unresolved,
+        **({"rescue_pass": rescue_info} if rescue_info else {}),
         "next_step_hint": hint,
     }
 
