@@ -267,6 +267,7 @@ async def _safe_fetch_raw(
     accept="text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
     client=None,
     max_bytes=_MAX_BYTES,
+    extra_headers=None,
 ):
     """Fetch a public URL following redirects safely, checking SSRF on every hop.
 
@@ -278,6 +279,7 @@ async def _safe_fetch_raw(
         "User-Agent": _USER_AGENT,
         "Accept": accept,
         "Accept-Language": "en-US,en;q=0.9",
+        **(extra_headers or {}),
     }
 
     async def _run(http_client):
@@ -319,9 +321,12 @@ async def _safe_fetch(
     *,
     accept="text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
     client=None,
+    extra_headers=None,
 ):
     """Like _safe_fetch_raw, but decodes the body to text using the response charset."""
-    raw, final_url, status, hdrs, err = await _safe_fetch_raw(url, accept=accept, client=client)
+    raw, final_url, status, hdrs, err = await _safe_fetch_raw(
+        url, accept=accept, client=client, extra_headers=extra_headers
+    )
     if err:
         return None, final_url, status, hdrs, err
     content_type = hdrs.get("content-type", "") if hasattr(hdrs, "get") else ""
@@ -1477,6 +1482,21 @@ async def find_company_contacts(domain_or_url, max_pages=8, deep=True, on_progre
                     if follow:
                         await _fetch_batch(follow, collect_hop=False)
 
+                async def _rendered():
+                    entries, checked = await deepcrawl.mine_rendered(actual_base, base_root, host, client)
+                    pages_checked.extend(checked)
+                    for e in entries:
+                        all_emails.setdefault(e["email"], e)
+
+                async def _websearch():
+                    try:
+                        entries, checked = await ws_task
+                    except Exception:
+                        entries, checked = [], []
+                    pages_checked.extend(checked)
+                    for e in entries:
+                        all_emails.setdefault(e["email"], e)
+
                 async def _sitemaps():
                     urls = await deepcrawl.deep_sitemap_urls(actual_base, base_root, seen_urls, client, limit=10)
                     await _fetch_batch(urls, collect_hop=False)
@@ -1502,14 +1522,25 @@ async def find_company_contacts(domain_or_url, max_pages=8, deep=True, on_progre
                 # so start both now and let them run while the cheap steps go first.
                 ct_task = asyncio.ensure_future(deepcrawl.discover_subdomains(base_root, client))
                 wb_task = asyncio.ensure_future(deepcrawl.mine_wayback(host, base_root, host, client))
+                # Web search only runs when the operator configured a TAVILY_API_KEY.
+                ws_task = (
+                    asyncio.ensure_future(deepcrawl.search_mentions(base_root, host, client))
+                    if deepcrawl.web_search_enabled()
+                    else None
+                )
                 try:
                     await _step("extra career/contact paths", _paths)
                     await _step("subdomains (CT logs + DNS)", _subdomains)
+                    await _step("JS-rendered pages (Jina Reader)", _rendered)
                     await _step("deep sitemaps", _sitemaps)
                     await _step("PDF documents", _pdfs)
+                    if ws_task is not None:
+                        await _step("web search (Tavily)", _websearch)
                     await _step("web archive", _wayback)
                 finally:
-                    for bg in (ct_task, wb_task):
+                    for bg in (ct_task, wb_task, ws_task):
+                        if bg is None:
+                            continue
                         if not bg.done():
                             bg.cancel()
 

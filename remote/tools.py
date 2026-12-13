@@ -1406,8 +1406,10 @@ async def find_company_emails(
     Set `exhaustive=True` when the normal crawl finds no hiring/contact
     address. It then also tries Certificate-Transparency subdomains
     (careers./jobs./join.), ~40 extra career/contact paths (incl. /career,
-    /vacancies and German/Spanish/French pages), gzipped sitemaps, job-
-    description PDFs, and archived copies of the site. Slower (up to ~30s per
+    /vacancies and German/Spanish/French pages), JavaScript-only pages
+    rendered by Jina Reader, gzipped sitemaps, job-description PDFs, job
+    boards that publish the company's address (web search, if the server has a
+    key), and archived copies of the site. Slower (up to ~30s per
     company). Emails with `archived: true` came from an old snapshot and may
     no longer be live: show them to the user and prefer live ones.
     """
@@ -1465,7 +1467,8 @@ async def find_multiple_company_emails(
       not-yet-contacted emails are gathered (staying within safe HTTP timeouts).
     - `exhaustive` (default true): if the target is still not met, a rescue pass
       re-crawls up to 4 companies that gave nothing, using the slower sources
-      (CT-log subdomains, extra paths, gz sitemaps, PDFs, web archive). Emails
+      (CT-log subdomains, extra paths, JS-rendered pages, gz sitemaps, PDFs,
+      web search, web archive). Emails
       flagged `archived: true` come from old snapshots; show them to the user.
     """
     _, identity = await current_user()

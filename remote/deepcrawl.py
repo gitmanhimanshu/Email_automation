@@ -5,8 +5,13 @@ its obvious careers/contact pages, SPA bundles, ATS boards and GitHub. When that
 still finds no hiring or contact address, `exhaustive=True` runs the slower,
 wider sources defined here:
 
-    discover_subdomains   Certificate Transparency logs (crt.sh) + verified DNS
-                          guesses for careers./jobs./join./talent. hosts
+    discover_subdomains   Certificate Transparency logs (CertSpotter, falling
+                          back to crt.sh) + verified DNS guesses for
+                          careers./jobs./join./talent. hosts
+    mine_rendered         JavaScript-only pages rendered by Jina Reader
+                          (r.jina.ai), incl. links hidden in JS menus
+    search_mentions       pages elsewhere on the web that publish an
+                          @company address (Tavily API; only with a key)
     extended_paths        ~40 extra career/contact URLs, incl. /career,
                           /vacancies, /karriere, /impressum, /humans.txt
     deep_sitemap_urls     sitemap.xml, .xml.gz, nested sitemap indexes
@@ -24,14 +29,27 @@ the SSRF checks apply; failures are swallowed so one dead source never ends a
 crawl. Addresses recovered from an archive are flagged `archived` so the model
 shows them to the user before sending.
 
+Third-party services (all free; keys optional and only raise limits):
+    Jina Reader   r.jina.ai              keyless: 20 req/min per IP; JINA_API_KEY raises it
+    CertSpotter   api.certspotter.com    keyless with a small hourly quota; CERTSPOTTER_API_KEY
+    crt.sh        crt.sh                 keyless, slow; fallback only
+    Archive       archive.org            keyless
+    Tavily        api.tavily.com         needs TAVILY_API_KEY (free monthly credits)
+Only public company URLs and domain names are sent to them, never user data.
+Common Crawl was evaluated and left out: its index server returned 502/504
+on most real queries, too unreliable for an interactive 30-second budget.
+
 This module imports `crawler` lazily because crawler imports this module.
 """
 import asyncio
 import gzip
 import io
+import os
 import random
 import re
 import string
+import time
+from collections import deque
 from urllib.parse import urlparse
 
 from . import verify
@@ -45,6 +63,38 @@ try:
     import dns.resolver as _dns_resolver
 except ImportError:  # pragma: no cover
     _dns_resolver = None
+
+JINA_API_KEY = os.getenv("JINA_API_KEY", "").strip()
+TAVILY_API_KEY = os.getenv("TAVILY_API_KEY", "").strip()
+CERTSPOTTER_API_KEY = os.getenv("CERTSPOTTER_API_KEY", "").strip()
+
+
+class _RateWindow:
+    """At most `limit` events per `seconds`, per process. Keeps us inside free quotas."""
+
+    def __init__(self, limit, seconds):
+        self.limit = limit
+        self.seconds = seconds
+        self._hits = deque()
+
+    def allow(self):
+        now = time.monotonic()
+        while self._hits and self._hits[0] < now - self.seconds:
+            self._hits.popleft()
+        if len(self._hits) >= self.limit:
+            return False
+        self._hits.append(now)
+        return True
+
+
+# Jina allows 20/min without a key; stay under it since every company shares our IP.
+_JINA_WINDOW = _RateWindow(limit=100 if JINA_API_KEY else 15, seconds=60)
+_TAVILY_WINDOW = _RateWindow(limit=20, seconds=60)
+
+
+def web_search_enabled():
+    return bool(TAVILY_API_KEY)
+
 
 # One company's whole exhaustive stage may not run longer than this.
 EXHAUSTIVE_TIMEOUT_S = 28.0
@@ -242,6 +292,14 @@ def _resolves(host):
         return False
 
 
+def certspotter_url(base_root):
+    """CertSpotter: every issued certificate's DNS names for base_root and its subdomains."""
+    return (
+        f"https://api.certspotter.com/v1/issuances?domain={base_root}"
+        "&include_subdomains=true&expand=dns_names"
+    )
+
+
 def ct_url(base_root):
     """crt.sh query for every unexpired certificate hostname under `base_root`."""
     return f"https://crt.sh/?q=%25.{base_root}&output=json&exclude=expired&deduplicate=Y"
@@ -265,18 +323,43 @@ async def discover_subdomains(base_root, client, limit=5):
 
     # 1. Certificate Transparency: every certificate ever issued for the domain
     #    names its hostnames, including ones that are not linked from anywhere.
+    #    CertSpotter answers in seconds; crt.sh is the slow fallback.
+    def _keep(name):
+        prefix = name.split("." + base_root)[0] if name.endswith(base_root) else ""
+        if _SUBDOMAIN_KEYWORD.search(prefix):
+            _add(name)
+
+    certspotter_ok = False
     try:
+        headers = {"Authorization": f"Bearer {CERTSPOTTER_API_KEY}"} if CERTSPOTTER_API_KEY else None
         text, _, status, _, err = await asyncio.wait_for(
-            crawler._safe_fetch(ct_url(base_root), accept="application/json", client=client),
-            timeout=9.0,
+            crawler._safe_fetch(
+                certspotter_url(base_root), accept="application/json", client=client, extra_headers=headers
+            ),
+            timeout=8.0,
         )
         if not err and status == 200 and text:
-            for blob in _NAME_VALUE_RE.findall(text):
-                for name in blob.split("\\n"):
-                    if _SUBDOMAIN_KEYWORD.search(name.split("." + base_root)[0] if name.endswith(base_root) else ""):
-                        _add(name)
+            import json
+
+            for issuance in json.loads(text):
+                for name in issuance.get("dns_names") or []:
+                    _keep(name)
+            certspotter_ok = True
     except Exception:
         pass
+
+    if not certspotter_ok:
+        try:
+            text, _, status, _, err = await asyncio.wait_for(
+                crawler._safe_fetch(ct_url(base_root), accept="application/json", client=client),
+                timeout=9.0,
+            )
+            if not err and status == 200 and text:
+                for blob in _NAME_VALUE_RE.findall(text):
+                    for name in blob.split("\\n"):
+                        _keep(name)
+        except Exception:
+            pass
 
     ct_found = len(found)
 
@@ -298,6 +381,185 @@ async def discover_subdomains(base_root, client, limit=5):
             pass
 
     return [f"https://{h}" for h in found[:limit]]
+
+
+# --- JavaScript-rendered pages (Jina Reader) -------------------------------
+
+_MD_LINK_RE = re.compile(r"\[([^\]]{0,200})\]\((https?://[^)\s]+)\)")
+_CAREER_LINK_RE = re.compile(
+    r"(career|job|join|hiring|recruit|talent|contact|team|people|work-with-us|vacanc|opening)",
+    re.IGNORECASE,
+)
+
+
+def jina_url(url):
+    return f"https://r.jina.ai/{url}"
+
+
+async def jina_read(url, client, with_links=False):
+    """The page as Jina Reader renders it (JavaScript executed), as markdown. None on failure.
+
+    `with_links` appends Jina's list of every link and button on the page, which
+    is how career links hidden inside JS menus get found.
+    """
+    from . import crawler
+
+    _, unsafe = await asyncio.to_thread(crawler._check_safe_url, url)
+    if unsafe or not _JINA_WINDOW.allow():
+        return None
+    headers = {"X-Return-Format": "markdown", "X-Timeout": "15"}
+    if with_links:
+        headers["X-With-Links-Summary"] = "true"
+    if JINA_API_KEY:
+        headers["Authorization"] = f"Bearer {JINA_API_KEY}"
+    try:
+        text, _, status, _, err = await asyncio.wait_for(
+            crawler._safe_fetch(jina_url(url), accept="text/plain,text/markdown,*/*", client=client, extra_headers=headers),
+            timeout=20.0,
+        )
+    except Exception:
+        return None
+    if err or status != 200 or not text:
+        return None
+    return text
+
+
+def markdown_links(markdown):
+    return [(u.rstrip(".,;"), label) for label, u in _MD_LINK_RE.findall(markdown or "")]
+
+
+async def mine_rendered(actual_base, base_root, target_host, client, max_pages=4):
+    """Render the homepage and up to three career/contact pages through Jina Reader.
+
+    Catches sites whose careers page or contact address only exists after
+    JavaScript runs, without running a browser on this server.
+    """
+    from . import crawler
+
+    entries, checked, seen = [], [], set()
+
+    async def _absorb(url, markdown):
+        # Rendered app pages are full of demo data ("lee@acme.com" in a product
+        # screenshot), so only the company's own addresses are kept.
+        found = [
+            f for f in crawler.extract_emails_from_text(markdown)
+            if f["email"].rsplit("@", 1)[1] == base_root or f["email"].rsplit("@", 1)[1].endswith("." + base_root)
+        ]
+        for f in found:
+            f["source_url"] = url
+        ranked = await asyncio.to_thread(crawler._enrich_and_rank_emails, found, target_host, url)
+        for r in ranked:
+            r["source_type"] = "rendered"
+        entries.extend(ranked)
+        checked.append({"url": url, "title": "Rendered by Jina Reader", "emails_found": len(ranked)})
+
+    home = await jina_read(actual_base, client, with_links=True)
+    targets = []
+    if home:
+        await _absorb(actual_base, home)
+        seen.add(actual_base.rstrip("/"))
+        for link, label in markdown_links(home):
+            clean = link.split("#", 1)[0].rstrip("/")
+            host = (urlparse(clean).hostname or "").lower()
+            if not (host == base_root or host.endswith("." + base_root)):
+                continue
+            if clean in seen or not _CAREER_LINK_RE.search(f"{clean} {label}"):
+                continue
+            if urlparse(clean).path.lower().endswith((".pdf", ".png", ".jpg", ".svg")):
+                continue
+            seen.add(clean)
+            targets.append(clean)
+    targets = targets[: max(0, max_pages - 1)]
+    pages = await asyncio.gather(*(jina_read(u, client) for u in targets), return_exceptions=True)
+    for url, md in zip(targets, pages):
+        if isinstance(md, str) and md:
+            await _absorb(url, md)
+    return entries, checked
+
+
+# --- Web search (Tavily) ----------------------------------------------------
+
+TAVILY_URL = "https://api.tavily.com/search"
+
+
+async def _tavily_post(client, payload):
+    """POST to Tavily. Separate so tests can replace it. Returns parsed JSON or None."""
+    import httpx
+
+    headers = {"Authorization": f"Bearer {TAVILY_API_KEY}", "Content-Type": "application/json"}
+    if client is not None:
+        resp = await client.post(TAVILY_URL, json=payload, headers=headers)
+    else:
+        async with httpx.AsyncClient(timeout=15.0) as own:
+            resp = await own.post(TAVILY_URL, json=payload, headers=headers)
+    if resp.status_code != 200:
+        return None
+    return resp.json()
+
+
+# Sites that list guessed "email format" patterns (jane.doe@...) or sell contact
+# data. Their addresses are not published by the company, so they are skipped.
+_PATTERN_SITE_HOSTS = (
+    "rocketreach.co", "leadiq.com", "zoominfo.com", "apollo.io", "hunter.io",
+    "signalhire.com", "contactout.com", "lusha.com", "adapt.io", "snov.io",
+    "voilanorbert.com", "emailformat.com", "email-format.com", "clearbit.com",
+    "seamless.ai", "kaspr.io", "uplead.com", "anymailfinder.com", "findthatlead.com",
+    "salesintel.io", "datanyze.com", "aeroleads.com", "getprospect.com", "skrapp.io",
+)
+
+
+def _is_pattern_site(url):
+    host = (urlparse(url).hostname or "").lower()
+    return any(host == h or host.endswith("." + h) for h in _PATTERN_SITE_HOSTS)
+
+
+async def search_mentions(base_root, target_host, client, max_results=8):
+    """Pages elsewhere on the web (job boards, posts) that publish an @base_root address.
+
+    Only addresses on the company's own domain are kept, each cited to the page
+    it was found on. Needs TAVILY_API_KEY; uses 1 credit (basic search).
+    """
+    from . import crawler
+
+    if not TAVILY_API_KEY or not _TAVILY_WINDOW.allow():
+        return [], []
+    query = (
+        f'"@{base_root}" (careers OR jobs OR hiring OR recruitment OR '
+        '"send your resume" OR "send your CV" OR "apply")'
+    )
+    payload = {
+        "query": query,
+        "search_depth": "basic",
+        "max_results": max_results,
+        "include_raw_content": "text",
+    }
+    try:
+        data = await asyncio.wait_for(_tavily_post(client, payload), timeout=15.0)
+    except Exception:
+        return [], []
+    if not isinstance(data, dict):
+        return [], []
+
+    entries, checked = [], []
+    for result in data.get("results") or []:
+        url = result.get("url") or ""
+        if _is_pattern_site(url):
+            continue
+        text = f"{result.get('content') or ''}\n{(result.get('raw_content') or '')[:100_000]}"
+        found = [
+            f for f in crawler.extract_emails_from_text(text)
+            if f["email"].rsplit("@", 1)[1] == base_root or f["email"].rsplit("@", 1)[1].endswith("." + base_root)
+        ]
+        if not found:
+            continue
+        for f in found:
+            f["source_url"] = url
+        ranked = await asyncio.to_thread(crawler._enrich_and_rank_emails, found, target_host, url)
+        for r in ranked:
+            r["source_type"] = "web_search"
+        entries.extend(ranked)
+        checked.append({"url": url, "title": (result.get("title") or "Web search result")[:120], "emails_found": len(ranked)})
+    return entries, checked
 
 
 # --- sitemaps -------------------------------------------------------------
