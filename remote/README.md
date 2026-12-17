@@ -121,7 +121,7 @@ GOOGLE_CLIENT_SECRET=xxxx
 PUBLIC_BASE_URL=https://your-domain.com
 DATABASE_URL=postgresql://user:pass@ep-xxx.neon.tech/setu?sslmode=require
 FREE_DAILY_SEND_LIMIT=25
-PRO_DAILY_SEND_LIMIT=50
+PRO_DAILY_SEND_LIMIT=80
 EMAIL_DELAY=5
 VERIFY_HR_EMAILS=false
 ENV=production
@@ -337,7 +337,7 @@ Ye model ke bharose nahi chhode gaye — server khud check karta hai:
   ki) to reject, kyunki HR ko "Request access" dikhta aur user ko pata bhi nahi chalta.
   Network fail ho to allow kar deta hai — inconclusive check kisi ko job apply karne
   se nahi rokna chahiye.
-- **Daily limit** — **25/day (Free)** and **50/day (Pro)** per user (resets at UTC midnight; Gmail's own limit ~500 hai)
+- **Daily limit** — **25/day (Free)** and **80/day (Pro)** per user (resets at UTC midnight; Gmail's own limit ~500 hai)
 - **Batch limit** — ek call mein max 25, taaki user beech mein review kar sake
 - **Dedupe** — same HR ko dobara mail nahi
 
