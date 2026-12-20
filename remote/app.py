@@ -174,8 +174,8 @@ mcp = FastMCP(
         "dashboard URL in get_my_profile, where they can sign in and upload the "
         "real file, then continue once it is saved.\n\n"
         "Sending is irreversible, but if the user has instructed you to send, do it. "
-        "The Free tier allows up to 25 emails per day and the Pro tier allows up to 80 emails per day "
+        "The Free tier allows up to 10 emails per day and the Pro tier allows up to 100 emails per day "
         "(resetting daily at UTC midnight). If a tool reports the daily limit is reached, "
-        "inform the user of their plan's daily cap (Free users can upgrade to Pro for 80/day, or wait until tomorrow)."
+        "inform the user of their plan's daily cap (Free users can upgrade to Pro for 100/day, or wait until tomorrow)."
     ),
 )

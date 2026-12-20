@@ -49,12 +49,12 @@ def link_problem(user):
 
 
 def daily_limit_for(user):
-    """Return the daily email send limit for this user's plan (Free: 25/day, Pro: 80/day)."""
+    """Return the daily email send limit for this user's plan (Free: 10/day, Pro: 100/day)."""
     return config.daily_limit_for((user or {}).get("plan", "free"))
 
 
 def plan_problem(user, sub):
-    """Daily allowance check (Free: 25/day, Pro: 80/day, resetting at UTC midnight)."""
+    """Daily allowance check (Free: 10/day, Pro: 100/day, resetting at UTC midnight)."""
     plan = ((user or {}).get("plan") or "free").strip().lower()
     limit = config.daily_limit_for(plan)
     used_today = storage.sent_today(sub)

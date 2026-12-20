@@ -59,9 +59,9 @@ SCOPES = [
 # Per-user guardrails. Gmail's own ceiling for a free account is roughly 500/day;
 # staying well under it protects the user's account reputation.
 MAX_PER_BATCH = 25
-# Free tier: 25 emails/day. Pro tier: 80 emails/day (resets at UTC midnight).
-FREE_DAILY_SEND_LIMIT = int(os.getenv("FREE_DAILY_SEND_LIMIT", os.getenv("DAILY_SEND_LIMIT", "25")))
-PRO_DAILY_SEND_LIMIT = int(os.getenv("PRO_DAILY_SEND_LIMIT", "80"))
+# Free tier: 10 emails/day. Pro tier: 100 emails/day (resets at UTC midnight).
+FREE_DAILY_SEND_LIMIT = int(os.getenv("FREE_DAILY_SEND_LIMIT", os.getenv("DAILY_SEND_LIMIT", "10")))
+PRO_DAILY_SEND_LIMIT = int(os.getenv("PRO_DAILY_SEND_LIMIT", "100"))
 DAILY_SEND_LIMIT = FREE_DAILY_SEND_LIMIT
 DEFAULT_DELAY_SECONDS = int(os.getenv("EMAIL_DELAY", "5"))
 
@@ -76,7 +76,7 @@ FREE_EMAIL_LIMIT = FREE_DAILY_SEND_LIMIT
 
 
 def daily_limit_for(plan: str | None) -> int:
-    """Return the daily email send cap for a billing plan ('free' -> 25, 'pro' -> 80)."""
+    """Return the daily email send cap for a billing plan ('free' -> 10, 'pro' -> 100)."""
     return PRO_DAILY_SEND_LIMIT if (plan or "").strip().lower() == "pro" else FREE_DAILY_SEND_LIMIT
 
 # Razorpay (Pro plan checkout). The secret stays on the server; only the key id
@@ -85,7 +85,7 @@ RAZORPAY_KEY_ID = os.getenv("RAZORPAY_KEY_ID", "").strip()
 RAZORPAY_KEY_SECRET = os.getenv("RAZORPAY_KEY_SECRET", "").strip()
 # The price is decided here, never by the browser. Amount is in the smallest
 # currency unit (paise for INR); Razorpay's minimum is 100.
-PRO_PRICE_PAISE = int(os.getenv("PRO_PRICE_PAISE", "49900"))
+PRO_PRICE_PAISE = int(os.getenv("PRO_PRICE_PAISE", "29900"))
 PRO_CURRENCY = os.getenv("PRO_CURRENCY", "INR").strip().upper() or "INR"
 PRO_PERIOD_DAYS = int(os.getenv("PRO_PERIOD_DAYS", "30"))
 
