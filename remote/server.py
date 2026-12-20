@@ -19,7 +19,7 @@ Run locally:  python -m remote.server
 """
 import inspect
 
-from . import admin, payments, tools, web  # noqa: F401  (importing registers their routes/tools)
+from . import admin, autopilot_tools, payments, tools, web  # noqa: F401  (importing registers their routes/tools)
 from . import config
 from .app import mcp  # noqa: F401  (re-exported: `from remote.server import mcp` still works)
 

@@ -1045,6 +1045,18 @@ def already_contacted(google_sub, emails):
     return {r["e"] for r in rows}
 
 
+def contacted_domains(google_sub, days):
+    """Company domains this user successfully mailed in the last `days` days."""
+    since = (datetime.now(timezone.utc) - timedelta(days=int(days))).isoformat(timespec="seconds")
+    with _db() as conn:
+        rows = _rows(
+            conn,
+            "SELECT DISTINCT LOWER(to_email) AS e FROM sends WHERE google_sub = ? AND success = 1 AND sent_at >= ?",
+            (google_sub, since),
+        )
+    return {r["e"].rsplit("@", 1)[1] for r in rows if r.get("e") and "@" in r["e"]}
+
+
 # --- Files ---
 #
 # NOTE: file bytes are stored in the database. That is a deliberate stopgap, not
@@ -1141,10 +1153,11 @@ def delete_user_data(google_sub):
             )["n"]
             conn.execute(_sql(f"DELETE FROM {table} WHERE google_sub = ?"), (google_sub,))
         # Per-user goal state lives in oauth_kv under the account id.
-        conn.execute(
-            _sql("DELETE FROM oauth_kv WHERE collection = ? AND kv_key = ?"),
-            ("outreach_goal", google_sub),
-        )
+        for collection in ("outreach_goal", "autopilot", "autopilot_day", "autopilot_lock"):
+            conn.execute(
+                _sql("DELETE FROM oauth_kv WHERE collection = ? AND kv_key = ?"),
+                (collection, google_sub),
+            )
         cur = conn.execute(_sql("DELETE FROM users WHERE google_sub = ?"), (google_sub,))
         counts["account"] = 1 if cur.rowcount else 0
     return counts

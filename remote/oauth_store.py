@@ -99,7 +99,7 @@ async def purge_user_oauth_state(sub, email):
         return 0
     removed = 0
     for collection, key in await asyncio.to_thread(storage.kv_keys):
-        if collection == "outreach_goal":
+        if collection in ("outreach_goal", "autopilot", "autopilot_day", "autopilot_lock"):
             continue
         try:
             value = await store.get(key, collection=collection)

@@ -45,6 +45,8 @@ Setu serves three roles, and the role changes what a good email looks like:
 | `get_my_stats` | The user's numbers at a glance — totals, companies reached, failures, quota, plan — for "show my stats". |
 | `find_company_emails` / `find_multiple_company_emails` | Crawl company sites for published HR addresses (each with its source URL, MX-checked, never guessed). `exhaustive=true` adds Certificate-Transparency subdomains (CertSpotter, crt.sh), ~40 extra career/contact paths, JavaScript-only pages rendered by Jina Reader, gzipped sitemaps, job-description PDFs, job boards that publish the address (Tavily web search, optional key) and Internet Archive copies; archive-sourced addresses are flagged `archived`. Optional keys: `JINA_API_KEY`, `CERTSPOTTER_API_KEY`, `TAVILY_API_KEY` (see `.env.example`). |
 | `start_outreach_goal` | Starts the apply-until-done loop. Target defaults to **5** if the user gives no number. Every send then returns `outreach_goal` (sent / remaining / next action), so the assistant keeps finding and sending until the target is met. |
+| `get_autopilot_settings` / `set_autopilot` | Optional, **off by default**. A cron job applies to fresh matching jobs for users who opted in: they write a short pitch, see a preview, and confirm with `i_understand=true`. Target is 5–10 per UTC day and never above the plan limit. |
+| `preview_autopilot_email`, `autopilot_block`, `get_autopilot_report` | Preview the exact email, block companies or addresses, and see what each run sent and why others were skipped. |
 | `get_outreach_progress` | Sent vs target for the running loop. |
 | `complete_outreach_goal` | Ends the loop (goal met, user stopped, or no more companies). |
 
@@ -222,3 +224,20 @@ Contributions are welcome — see **[CONTRIBUTING.md](CONTRIBUTING.md)** for set
 ## License
 
 [MIT](LICENSE) © 2026 Himanshu Yadav
+
+## Autopilot (cron)
+
+Off unless you set `AUTOPILOT_ENABLED=true` on the server, and each user must turn it on for their own account (`set_autopilot`). On a schedule it searches fresh job postings for the user's query, finds an address the company **published for hiring** (cited to its page; no guessing, no archived snapshots), verifies the domain accepts mail, and sends the user's own pitch and resume from their Gmail.
+
+- Each opted-in user runs in their own task (`AUTOPILOT_CONCURRENCY` at a time); one failing never stops another.
+- Per UTC day the goal is clamped to **5–10** sends and never exceeds the plan's daily limit. A run loops through companies until the goal is met, candidates run out, or `AUTOPILOT_RUN_BUDGET_S` ends. Later runs the same day top up the shortfall.
+- Never the same address twice, never the same company within `AUTOPILOT_DOMAIN_COOLDOWN_DAYS`, never anything the user blocked.
+- Gmail access comes from the Google sign-in grant the user already gave (the OAuth layer keeps the refresh token encrypted). If Google refuses it, the account is marked `needs_reauth` and skipped until the user signs in again.
+
+Run it from cron on the server (every four hours is plenty; runs after the day's goal is met exit at once):
+
+```
+0 */4 * * * cd ~/setu && docker compose exec -T setu python -m remote.autopilot >> ~/autopilot.log 2>&1
+```
+
+`python -m remote.autopilot --dry-run` finds contacts and renders emails without sending anything; `--user SUB` limits it to one account.

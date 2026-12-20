@@ -69,6 +69,22 @@ DEFAULT_DELAY_SECONDS = int(os.getenv("EMAIL_DELAY", "5"))
 # many, the assistant keeps finding + sending until this many go out.
 DEFAULT_OUTREACH_TARGET = int(os.getenv("DEFAULT_OUTREACH_TARGET", "5"))
 MAX_OUTREACH_TARGET = max(PRO_DAILY_SEND_LIMIT, FREE_DAILY_SEND_LIMIT)  # a goal can never exceed the biggest daily cap
+
+# --- Autopilot (cron-driven outreach) ---------------------------------------
+# Off unless the operator turns it on, AND each user must switch it on for their
+# own account. Sends happen from the user's own Gmail, within their plan's daily
+# limit, to addresses a company published for hiring.
+AUTOPILOT_ENABLED = os.getenv("AUTOPILOT_ENABLED", "false").strip().lower() in ("1", "true", "yes")
+AUTOPILOT_MIN_TARGET = 5            # a run never aims below this (unless the plan quota is lower)
+AUTOPILOT_MAX_TARGET = 10           # nor above this, per user per UTC day
+AUTOPILOT_CONCURRENCY = int(os.getenv("AUTOPILOT_CONCURRENCY", "3"))          # users processed at once
+AUTOPILOT_RUN_BUDGET_S = int(os.getenv("AUTOPILOT_RUN_BUDGET_S", "1200"))     # per user, per run
+AUTOPILOT_DELAY_SECONDS = int(os.getenv("AUTOPILOT_DELAY_SECONDS", "30"))     # pause between sends
+AUTOPILOT_CRAWL_WAVE = int(os.getenv("AUTOPILOT_CRAWL_WAVE", "4"))            # companies crawled at once
+AUTOPILOT_MAX_COMPANIES = int(os.getenv("AUTOPILOT_MAX_COMPANIES", "60"))     # candidates tried per run
+AUTOPILOT_JOB_MAX_AGE_DAYS = int(os.getenv("AUTOPILOT_JOB_MAX_AGE_DAYS", "30"))
+AUTOPILOT_DOMAIN_COOLDOWN_DAYS = int(os.getenv("AUTOPILOT_DOMAIN_COOLDOWN_DAYS", "90"))
+
 OUTREACH_GOAL_TTL_SECONDS = 24 * 3600
 
 # Free tier daily limit
