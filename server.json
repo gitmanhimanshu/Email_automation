@@ -1,14 +1,23 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "io.github.gitmanhimanshu/email_automation",
-  "title": "Setu — Send-Only Gmail MCP Server",
-  "description": "Send-only Gmail MCP server (gmail.send) with job search, crawling, and same-thread follow-ups.",
+  "name": "io.github.gitmanhimanshu/setu-email-mcp",
+  "title": "Setu: Email MCP Server for Gmail",
+  "description": "Send email from your own Gmail with AI. Send-only access, job search and same-thread follow-ups.",
   "repository": {
     "url": "https://github.com/gitmanhimanshu/Email_automation",
     "source": "github"
   },
   "version": "1.0.0",
-  "websiteUrl": "https://setu.mimanasa.online",
+  "websiteUrl": "https://setu.mimanasa.online/email-mcp-server",
+  "icons": [
+    {
+      "src": "https://setu.mimanasa.online/icon.png",
+      "mimeType": "image/png",
+      "sizes": [
+        "64x64"
+      ]
+    }
+  ],
   "remotes": [
     {
       "type": "streamable-http",

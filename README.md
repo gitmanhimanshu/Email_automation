@@ -86,7 +86,7 @@ curl -i -s -X POST https://api.mimanasa.online/mcp \
 - **Live Interactive Demo & Tutorials:** [setu.mimanasa.online/how-it-works](https://setu.mimanasa.online/how-it-works) · [setu.mimanasa.online/tutorials](https://setu.mimanasa.online/tutorials)
 
 ### Registry Manifests & Project Identity
-- **Official MCP Registry manifest:** [`server.json`](server.json) (`io.github.gitmanhimanshu/email_automation`)
+- **Official MCP Registry manifest:** [`server.json`](server.json) (`io.github.gitmanhimanshu/setu-email-mcp`)
 - **Glama maintainer manifest:** [`glama.json`](glama.json)
 - **Not affiliated with SetuHQ:** This repository (`gitmanhimanshu/Email_automation`) is **Setu** — a send-only Gmail outreach MCP server — and is unrelated to **SetuHQ** (PAN/GST/UPI fintech APIs).
 
