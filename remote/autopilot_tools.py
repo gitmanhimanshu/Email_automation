@@ -7,6 +7,7 @@ emails are sent from their Gmail without asking each time.
 from . import autopilot, config, rules, storage
 from .app import mcp
 from .identity import current_user
+from .labels import reads, writes
 
 CONSENT_TEXT = (
     "Autopilot sends emails from this user's own Gmail WITHOUT asking each time. "
@@ -50,7 +51,7 @@ def _preview(settings, user, company="Example Co", job_title="Backend Developer"
     return {"subject": subject, "body": body}
 
 
-@mcp.tool
+@mcp.tool(**reads("Get autopilot settings"))
 async def get_autopilot_settings() -> dict:
     """Show this user's autopilot settings and a preview of the email it would send."""
     _, identity = await current_user()
@@ -61,7 +62,7 @@ async def get_autopilot_settings() -> dict:
     return {"success": True, **_summary(settings, user, sub), "preview": _preview(settings, user)}
 
 
-@mcp.tool
+@mcp.tool(**writes("Change autopilot settings", destructive=True, web=True))
 async def set_autopilot(
     enabled: bool | None = None,
     query: str | None = None,
@@ -157,7 +158,7 @@ async def set_autopilot(
     return {"success": True, **_summary(settings, user, sub), "preview": _preview(settings, user), "notes": notes}
 
 
-@mcp.tool
+@mcp.tool(**reads("Preview an autopilot email"))
 async def preview_autopilot_email(company: str = "Example Co", job_title: str = "Backend Developer") -> dict:
     """Render the exact email autopilot would send for a given company and job title."""
     _, identity = await current_user()
@@ -169,7 +170,7 @@ async def preview_autopilot_email(company: str = "Example Co", job_title: str = 
     return {"success": True, **_preview(settings, user, company[:80], job_title[:80])}
 
 
-@mcp.tool
+@mcp.tool(**writes("Edit the autopilot block list", destructive=True))
 async def autopilot_block(add: list[str] | None = None, remove: list[str] | None = None) -> dict:
     """Stop autopilot from ever writing to a company or address. Give domains (acme.com) or emails."""
     _, identity = await current_user()
@@ -187,7 +188,7 @@ async def autopilot_block(add: list[str] | None = None, remove: list[str] | None
     return {"success": True, "blocked": settings["blocked"]}
 
 
-@mcp.tool
+@mcp.tool(**reads("Get the autopilot report"))
 async def get_autopilot_report() -> dict:
     """What autopilot did recently: sends per run, which companies, and why others were skipped."""
     _, identity = await current_user()

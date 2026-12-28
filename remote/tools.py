@@ -15,6 +15,7 @@ from fastmcp import Context
 from . import attachments, config, crawler, gmail, jobs, signals, storage, verify
 from .app import mcp
 from .identity import current_user
+from .labels import reads, writes
 from .models import Application, Candidate
 from .rules import append_link, daily_limit_for, link_problem, plan_problem, role_of
 
@@ -71,7 +72,7 @@ def _parse_extra_data(raw):
         return {"raw": str(raw)}
 
 
-@mcp.tool
+@mcp.tool(**reads("Get my profile and quota"))
 async def get_my_profile() -> dict:
     """Who the signed-in user is, their role, links, profiles, plan, and quota.
 
@@ -128,7 +129,7 @@ async def get_my_profile() -> dict:
     }
 
 
-@mcp.tool
+@mcp.tool(**writes("Save profile details", destructive=True))
 async def set_profile_info(
     city: str | None = None,
     expected_ctc: str | None = None,
@@ -185,7 +186,7 @@ async def set_profile_info(
     }
 
 
-@mcp.tool
+@mcp.tool(**writes("Update LinkedIn, GitHub and job details", destructive=True))
 async def update_profile(
     linkedin_url: str | None = None,
     github_url: str | None = None,
@@ -240,7 +241,7 @@ async def update_profile(
     }
 
 
-@mcp.tool
+@mcp.tool(**writes("Set my role", destructive=False))
 async def set_role(role: str) -> dict:
     """Set what the user does. Ask them; don't infer it from context.
 
@@ -277,7 +278,7 @@ async def set_role(role: str) -> dict:
     }
 
 
-@mcp.tool
+@mcp.tool(**writes("Save a resume or portfolio link", destructive=True))
 async def save_link(
     link: str,
     name: str | None = None,
@@ -347,7 +348,7 @@ async def save_link(
     }
 
 
-@mcp.tool
+@mcp.tool(**reads("List saved links"))
 async def list_saved_links() -> dict:
     """List the saved links for this user, with which one is the default.
 
@@ -368,7 +369,7 @@ async def list_saved_links() -> dict:
     }
 
 
-@mcp.tool
+@mcp.tool(**writes("Choose the default link", destructive=False))
 async def set_default_link(name: str) -> dict:
     """Choose which saved link is used by default on future sends."""
     cleaned, error = _clean_or_error(name)
@@ -396,7 +397,7 @@ async def set_default_link(name: str) -> dict:
     }
 
 
-@mcp.tool
+@mcp.tool(**writes("Delete a saved link", destructive=True))
 async def delete_link(name: str) -> dict:
     """Delete one saved link by name."""
     cleaned, error = _clean_or_error(name)
@@ -433,7 +434,7 @@ async def _report(ctx, progress, total, message):
         pass
 
 
-@mcp.tool
+@mcp.tool(**reads("Check email addresses", web=True))
 async def verify_hr_emails(
     candidates: list[Candidate],
     ctx: Context | None = None,
@@ -568,7 +569,7 @@ def _with_goal(sub, user, payload):
     return payload
 
 
-@mcp.tool
+@mcp.tool(**writes("Start an outreach goal", destructive=False, repeatable=False))
 async def start_outreach_goal(
     target: int | None = None,
     query: str = "",
@@ -644,7 +645,7 @@ async def start_outreach_goal(
     }
 
 
-@mcp.tool
+@mcp.tool(**reads("Get outreach progress"))
 async def get_outreach_progress() -> dict:
     """How far the current application loop has got: sent vs target and what to do next."""
     _, identity = await current_user()
@@ -658,7 +659,7 @@ async def get_outreach_progress() -> dict:
     return status
 
 
-@mcp.tool
+@mcp.tool(**writes("End the outreach goal", destructive=False))
 async def complete_outreach_goal(reason: str = "done") -> dict:
     """End the current application loop (goal met, user said stop, or no more companies)."""
     _, identity = await current_user()
@@ -812,7 +813,7 @@ async def _send_one(
     return result, None
 
 
-@mcp.tool
+@mcp.tool(**writes("Send one email", destructive=True, repeatable=False, web=True))
 async def send_application(
     to: str,
     subject: str,
@@ -891,7 +892,7 @@ async def send_application(
     return _with_goal(sub, user, result)
 
 
-@mcp.tool
+@mcp.tool(**writes("Send a follow-up email", destructive=True, repeatable=False, web=True))
 async def send_followup(
     body: str,
     send_id: int | None = None,
@@ -982,7 +983,7 @@ async def send_followup(
     return result
 
 
-@mcp.tool
+@mcp.tool(**writes("Send a batch of emails", destructive=True, repeatable=False, web=True))
 async def send_applications(
     applications: list[Application],
     delay_seconds: int | None = None,
@@ -1150,7 +1151,7 @@ async def send_applications(
     return _with_goal(sub, user, payload)
 
 
-@mcp.tool
+@mcp.tool(**reads("Get sent email history"))
 async def get_sent_history(limit: int = 20) -> dict:
     """The applications this user has already sent, newest first."""
     _, identity = await current_user()
@@ -1166,7 +1167,7 @@ async def get_sent_history(limit: int = 20) -> dict:
     }
 
 
-@mcp.tool
+@mcp.tool(**reads("Get my sending stats"))
 async def get_my_stats() -> dict:
     """The user's numbers at a glance - call when they ask how it is going."""
     _, identity = await current_user()
@@ -1218,7 +1219,7 @@ async def get_my_stats() -> dict:
     }
 
 
-@mcp.tool
+@mcp.tool(**reads("See who opened my links"))
 async def get_link_activity(limit: int = 50) -> dict:
     """Who has been opening the links you sent, and what to do about it.
 
@@ -1284,7 +1285,7 @@ async def get_link_activity(limit: int = 50) -> dict:
     }
 
 
-@mcp.tool
+@mcp.tool(**reads("Find emails due for a follow-up"))
 async def get_followups_due(
     cold_after_days: int = 4,
     min_gap_days: int = 3,
@@ -1349,7 +1350,7 @@ def _annotate_contacted(sub, entries, email_key="email"):
     return contacted
 
 
-@mcp.tool
+@mcp.tool(**reads("Read a careers or job page", web=True))
 async def scrape_careers_page(
     url: str,
     max_chars: int = 8000,
@@ -1380,7 +1381,7 @@ async def scrape_careers_page(
     return result
 
 
-@mcp.tool
+@mcp.tool(**reads("Find a company's hiring emails", web=True))
 async def find_company_emails(
     company_domain: str = "",
     max_pages: int = 8,
@@ -1442,7 +1443,7 @@ _AGGREGATOR_DOMAINS = {
 }
 
 
-@mcp.tool
+@mcp.tool(**reads("Find hiring emails at several companies", web=True))
 async def find_multiple_company_emails(
     companies: list[str] | None = None,
     auto_discover_query: str = "",
@@ -1741,7 +1742,7 @@ async def find_multiple_company_emails(
     }
 
 
-@mcp.tool
+@mcp.tool(**reads("Load recipients from a Google Sheet", web=True))
 async def load_recipients_from_sheet(
     sheet_url: str,
     verify_mx: bool = True,
@@ -1814,7 +1815,7 @@ async def load_recipients_from_sheet(
     }
 
 
-@mcp.tool
+@mcp.tool(**reads("Search public job boards", web=True))
 async def search_jobs(
     query: str = "",
     location: str | None = None,
