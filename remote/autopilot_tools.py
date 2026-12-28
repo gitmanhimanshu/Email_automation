@@ -172,7 +172,15 @@ async def preview_autopilot_email(company: str = "Example Co", job_title: str = 
 
 @mcp.tool(**writes("Edit the autopilot block list", destructive=True))
 async def autopilot_block(add: list[str] | None = None, remove: list[str] | None = None) -> dict:
-    """Stop autopilot from ever writing to a company or address. Give domains (acme.com) or emails."""
+    """Add or remove companies and addresses that autopilot must never email.
+
+    `add` and `remove` are lists of domains ("acme.com") or full email
+    addresses ("hr@acme.com"); pass either or both. A domain covers every
+    address at exactly that domain, not its subdomains. To remove an entry,
+    write it as it appears in the returned `blocked` list. The list is kept
+    until changed, holds up to 500 entries, and applies to autopilot only: it
+    does not stop emails the user sends from chat, or undo ones already sent.
+    """
     _, identity = await current_user()
     sub = identity["sub"]
     settings = autopilot.get_settings(sub)
@@ -190,7 +198,12 @@ async def autopilot_block(add: list[str] | None = None, remove: list[str] | None
 
 @mcp.tool(**reads("Get the autopilot report"))
 async def get_autopilot_report() -> dict:
-    """What autopilot did recently: sends per run, which companies, and why others were skipped."""
+    """Report what autopilot did in its most recent runs.
+
+    Shows, for each of the last 5 runs, how many emails went out, to which
+    companies, and why others were skipped, plus the current settings. Covers
+    autopilot only; use `get_sent_history` to look up individual emails.
+    """
     _, identity = await current_user()
     sub = identity["sub"]
     user = storage.get_user(sub) or {}

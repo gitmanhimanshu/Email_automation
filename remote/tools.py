@@ -141,11 +141,18 @@ async def set_profile_info(
     skills: str | None = None,
     custom_fields_json: str | None = None,
 ) -> dict:
-    """Save or update candidate/user profile details for email personalization.
+    """Save the user's job-search facts, used to personalise their emails.
 
-    Store structured fields like city, expected_ctc, current_ctc, notice_period,
-    experience, phone, preferred_location, skills, or pass custom_fields_json
-    as a JSON object string (e.g. '{"portfolio": "https://..."}').
+    For city, CTC, notice period, experience, phone, preferred location and
+    skills. LinkedIn, GitHub and the reason for a job change go in
+    `update_profile` instead.
+
+    Only the fields you pass change; an existing value is overwritten, and
+    omitted or blank fields are left as they are (so this cannot clear one).
+    Every field is free text, e.g. expected_ctc "12 LPA", notice_period
+    "30 days", skills "Python, FastAPI, Postgres". Use `custom_fields_json`
+    for anything else, as a JSON object string: '{"portfolio": "https://..."}'.
+    Save only what the user told you; never guess a value.
     """
     updates: dict[str, str] = {}
     for key, val in (
@@ -193,10 +200,15 @@ async def update_profile(
     reason_for_job_change: str | None = None,
     extra_data_json: str | None = None,
 ) -> dict:
-    """Update profile details: LinkedIn URL, GitHub URL, reason for job change, or extra data.
+    """Save the user's LinkedIn URL, GitHub URL, reason for job change, or extra notes.
 
-    Call this when the user shares their LinkedIn profile, GitHub link, reason for switching jobs,
-    or additional preferences (as JSON string or plain text in `extra_data_json`) for outreach context.
+    Call this when the user shares one of these. City, CTC, notice period,
+    experience, phone and skills go in `set_profile_info` instead.
+
+    Only the fields you pass change: omit a field to keep it, pass an empty
+    string to clear it. URLs must start with http:// or https://.
+    `extra_data_json` takes a JSON object string or plain text, and replaces
+    all previously saved extra data rather than merging with it.
     """
     _, identity = await current_user()
     sub = identity["sub"]
@@ -371,7 +383,13 @@ async def list_saved_links() -> dict:
 
 @mcp.tool(**writes("Choose the default link", destructive=False))
 async def set_default_link(name: str) -> dict:
-    """Choose which saved link is used by default on future sends."""
+    """Choose which saved link goes out when a send does not name one.
+
+    `name` is the link's exact saved name, as shown by `list_saved_links`. It
+    replaces the previous default and affects future emails only. An unknown
+    name changes nothing and returns the names that do exist. To use another
+    link for a single email, pass `link_name` when sending instead.
+    """
     cleaned, error = _clean_or_error(name)
     if error:
         return {"success": False, "error": error}
@@ -399,7 +417,14 @@ async def set_default_link(name: str) -> dict:
 
 @mcp.tool(**writes("Delete a saved link", destructive=True))
 async def delete_link(name: str) -> dict:
-    """Delete one saved link by name."""
+    """Permanently delete one saved link. Ask the user before calling this.
+
+    `name` is the link's exact saved name, as shown by `list_saved_links`; an
+    unknown name deletes nothing and returns an error. If it was the default,
+    the most recently updated remaining link becomes the default. If none is
+    left, a job seeker cannot send until they save a new resume link. To only
+    switch defaults, use `set_default_link`.
+    """
     cleaned, error = _clean_or_error(name)
     if error:
         return {"success": False, "error": error}
@@ -647,7 +672,11 @@ async def start_outreach_goal(
 
 @mcp.tool(**reads("Get outreach progress"))
 async def get_outreach_progress() -> dict:
-    """How far the current application loop has got: sent vs target and what to do next."""
+    """Check the running outreach goal: sent vs target, how many remain, and what to do next.
+
+    Covers only the goal begun with `start_outreach_goal`; if none is running
+    it says so. For lifetime totals use `get_my_stats`.
+    """
     _, identity = await current_user()
     sub = identity["sub"]
     status = _goal_status(sub)
@@ -661,7 +690,14 @@ async def get_outreach_progress() -> dict:
 
 @mcp.tool(**writes("End the outreach goal", destructive=False))
 async def complete_outreach_goal(reason: str = "done") -> dict:
-    """End the current application loop (goal met, user said stop, or no more companies)."""
+    """End the running outreach goal and return its final progress.
+
+    Call this when the target is met, the user says stop, or no new companies
+    are left. `reason` is a short free-text note echoed back in the result,
+    e.g. "target met" or "user stopped" (default "done"). It only clears the
+    goal: emails already sent and their history stay. Safe to call when no goal
+    is running. A new goal can be started any time with `start_outreach_goal`.
+    """
     _, identity = await current_user()
     sub = identity["sub"]
     final = _goal_status(sub)
@@ -1153,7 +1189,14 @@ async def send_applications(
 
 @mcp.tool(**reads("Get sent email history"))
 async def get_sent_history(limit: int = 20) -> dict:
-    """The applications this user has already sent, newest first."""
+    """List the user's individual emails sent through Setu, newest first.
+
+    Use it to look up one email: who it went to, the subject, when, and how
+    often its link was opened. Failed attempts are listed too, so check
+    `success` on each entry. An entry's `id` is what `send_followup` takes as
+    `send_id`. `limit` is how many to return (default 20). For totals use
+    `get_my_stats`; for who opened a link use `get_link_activity`.
+    """
     _, identity = await current_user()
     sub = identity["sub"]
     storage.upsert_user(sub, identity["email"], identity.get("name"))
@@ -1169,7 +1212,14 @@ async def get_sent_history(limit: int = 20) -> dict:
 
 @mcp.tool(**reads("Get my sending stats"))
 async def get_my_stats() -> dict:
-    """The user's numbers at a glance - call when they ask how it is going."""
+    """Summarise the user's sending totals and what is left of today's quota.
+
+    Returns lifetime emails sent and failed, link opens, companies reached,
+    the plan with its daily limit and remaining sends (the day resets at
+    midnight UTC), and the 5 most recent emails. Call it when the user asks how
+    it is going or how many emails they can still send. For the full list use
+    `get_sent_history`; for the current goal use `get_outreach_progress`.
+    """
     _, identity = await current_user()
     sub = identity["sub"]
     storage.upsert_user(sub, identity["email"], identity.get("name"))
@@ -1356,7 +1406,10 @@ async def scrape_careers_page(
     max_chars: int = 8000,
     ctx: Context | None = None,
 ) -> dict:
-    """Built-in free crawler: read a public company, careers, or job page.
+    """Read ONE public page: a company, careers, or job page.
+
+    Returns that page's text. When you only need a company's hiring emails, use
+    `find_company_emails`, which crawls the whole site.
 
     Use this instead of asking the user for external scraping plugins when
     reading a company's website, careers page, Greenhouse/Lever board, or job
