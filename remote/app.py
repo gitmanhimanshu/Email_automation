@@ -10,6 +10,7 @@ import time
 
 from fastmcp import FastMCP
 from fastmcp.server.auth.providers.google import GoogleProvider
+from mcp.types import Icon
 
 from . import config, oauth_store, storage
 
@@ -65,7 +66,10 @@ def _build_auth():
         base_url=config.BASE_URL,
         redirect_path=config.REDIRECT_PATH,
         required_scopes=config.SCOPES,
-        require_authorization_consent=False,
+        # Every app shares one Google client ID, so Google cannot tell them apart and
+        # may silently reuse an earlier approval. This page names the app and where the
+        # sign-in goes, and ties the sign-in to this browser. Never turn it off.
+        require_authorization_consent=True,
     )
     try:
         sig = inspect.signature(GoogleProvider.__init__)
@@ -99,6 +103,9 @@ except Exception:
 
 mcp = FastMCP(
     "Setu",
+    # Name, logo and site shown on the consent page, so people see this is Setu.
+    website_url="https://setu.mimanasa.online",
+    icons=[Icon(src="https://setu.mimanasa.online/icon.png", mimeType="image/png", sizes=["64x64"])],
     **_mcp_kwargs,
     instructions=(
         "Setu sends email from the signed-in user's own Gmail — not only job "
