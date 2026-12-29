@@ -13,10 +13,12 @@ import json
 import re
 import socket
 import time
+import zlib
 from html.parser import HTMLParser
 from io import StringIO
 from urllib.parse import unquote, urljoin, urlparse
 
+import httpcore
 import httpx
 
 try:
@@ -204,14 +206,106 @@ def _is_public_ip(ip_str):
         ip = ipaddress.ip_address(ip_str)
     except ValueError:
         return False
-    return not (
+    # is_global also rules out the shared range 100.64.0.0/10, which is_private
+    # does not cover and where some clouds keep their metadata service.
+    return ip.is_global and not (
         ip.is_private
         or ip.is_loopback
         or ip.is_link_local
         or ip.is_multicast
         or ip.is_reserved
         or ip.is_unspecified
+        or getattr(ip, "is_site_local", False)
     )
+
+
+class _PublicOnlyBackend(httpcore.AsyncNetworkBackend):
+    """Opens connections to public addresses only.
+
+    _check_safe_url looks a name up before the request, but the HTTP client looks
+    it up again when it connects, and a hostile DNS server can answer differently
+    the second time (DNS rebinding). Here the address that is checked is the
+    address that is connected to. TLS still verifies the certificate against the
+    hostname, because only the TCP connection uses the address.
+    """
+
+    def __init__(self):
+        self._inner = httpcore.AnyIOBackend()
+
+    async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+        try:
+            infos = await asyncio.to_thread(socket.getaddrinfo, host, port, type=socket.SOCK_STREAM)
+        except (OSError, UnicodeError) as exc:
+            raise httpcore.ConnectError(f"Could not resolve host {host}: {exc}") from exc
+
+        addresses = list(dict.fromkeys(info[4][0] for info in infos))
+        for addr in addresses:
+            if not _is_public_ip(addr):
+                raise httpcore.ConnectError(f"Blocked non-public IP for host {host}: {addr}")
+
+        error = httpcore.ConnectError(f"Could not resolve host {host}.")
+        for addr in sorted(addresses, key=lambda a: ":" in a):  # IPv4 first
+            try:
+                return await self._inner.connect_tcp(
+                    addr, port, timeout=timeout, local_address=local_address, socket_options=socket_options
+                )
+            except (httpcore.ConnectError, httpcore.ConnectTimeout) as exc:
+                error = exc
+        raise error
+
+    async def connect_unix_socket(self, path, timeout=None, socket_options=None):
+        raise httpcore.ConnectError("Blocked unix socket.")
+
+    async def sleep(self, seconds):
+        await self._inner.sleep(seconds)
+
+
+def _guarded_client():
+    """An httpx client that can only connect to public addresses.
+
+    httpx has no public option for the network backend, so it is set on the
+    connection pool. If a future httpx moves it, this raises instead of quietly
+    returning an unguarded client.
+    """
+    transport = httpx.AsyncHTTPTransport()
+    if not isinstance(getattr(transport._pool, "_network_backend", None), httpcore.AsyncNetworkBackend):
+        raise RuntimeError("This httpx/httpcore version is not supported by the SSRF guard.")
+    transport._pool._network_backend = _PublicOnlyBackend()
+    return httpx.AsyncClient(
+        transport=transport, timeout=_FETCH_TIMEOUT, follow_redirects=False, trust_env=False
+    )
+
+
+async def _read_capped(resp, max_bytes):
+    """The decoded body, never holding more than max_bytes of it.
+
+    httpx would download and unpack everything first, so a small gzip file could
+    expand to hundreds of MB. Reading stops as soon as the cap is reached.
+    """
+    encoding = resp.headers.get("content-encoding", "").strip().lower()
+    if encoding in ("", "identity"):
+        decoder = None
+    elif encoding in ("gzip", "x-gzip", "deflate"):
+        decoder = zlib.decompressobj(wbits=47)  # detects gzip or zlib
+    else:
+        raise ValueError(f"unsupported content encoding {encoding!r}")
+
+    body = bytearray()
+    async for chunk in resp.aiter_raw():
+        room = max_bytes - len(body)
+        if decoder is None:
+            body += chunk[:room]
+        else:
+            try:
+                body += decoder.decompress(chunk, room)
+            except zlib.error:
+                if encoding != "deflate" or body:
+                    raise
+                decoder = zlib.decompressobj(wbits=-15)  # some servers send raw deflate
+                body += decoder.decompress(chunk, room)
+        if len(body) >= max_bytes:
+            break
+    return bytes(body)
 
 
 def _check_safe_url(url):
@@ -223,10 +317,14 @@ def _check_safe_url(url):
     if not text.startswith(("http://", "https://")):
         return None, f"URL must start with http:// or https:// (got {text!r})."
 
-    parsed = urlparse(text)
-    host = (parsed.hostname or "").strip().lower()
+    try:
+        parsed = urlparse(text)
+        host = (parsed.hostname or "").strip().lower()
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError as exc:
+        return None, f"Invalid URL: {exc}"
     if not host:
-        return None, "URL has no valid hostname."
+        return None, "Invalid URL: no hostname."
 
     if host == "localhost" or host.endswith((".local", ".internal", ".localhost")):
         return None, f"Blocked local/internal host: {host}"
@@ -241,8 +339,10 @@ def _check_safe_url(url):
         pass
 
     try:
-        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
-    except socket.gaierror as exc:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except UnicodeError as exc:
+        return None, f"Invalid URL: {exc}"
+    except OSError as exc:
         return None, f"Could not resolve host {host}: {exc}"
 
     if not infos:
@@ -273,6 +373,7 @@ async def _safe_fetch_raw(
 
     Returns (raw_bytes, final_url, status, headers, error). The body is cut at
     `max_bytes`. Binary-safe, so PDFs and gzipped sitemaps can use it too.
+    A `client` passed in must come from _guarded_client().
     """
     current = url
     headers = {
@@ -280,6 +381,7 @@ async def _safe_fetch_raw(
         "Accept": accept,
         "Accept-Language": "en-US,en;q=0.9",
         **(extra_headers or {}),
+        "Accept-Encoding": "gzip, deflate",  # what _read_capped can unpack
     }
 
     async def _run(http_client):
@@ -290,29 +392,27 @@ async def _safe_fetch_raw(
                 return None, current, 0, {}, err
 
             try:
-                resp = await http_client.get(safe_url, headers=headers)
-            except httpx.HTTPError as exc:
-                return None, safe_url, 0, {}, f"Request failed: {exc}"
-
-            if resp.status_code in (301, 302, 303, 307, 308):
-                loc = resp.headers.get("location")
-                if not loc:
-                    break
-                current = urljoin(safe_url, loc)
-                continue
-
-            raw = getattr(resp, "content", b"")
-            if not isinstance(raw, (bytes, bytearray)):
-                return None, safe_url, 0, {}, "Invalid non-bytes HTTP response."
-            hdrs = getattr(resp, "headers", None) or {}
-            return bytes(raw[:max_bytes]), str(resp.url), resp.status_code, dict(hdrs) if hasattr(hdrs, "items") else {}, None
+                async with http_client.stream("GET", safe_url, headers=headers) as resp:
+                    if resp.status_code in (301, 302, 303, 307, 308):
+                        loc = resp.headers.get("location")
+                        if not loc:
+                            break
+                        current = urljoin(safe_url, loc)
+                        continue
+                    raw = await _read_capped(resp, max_bytes)
+                    return raw, str(resp.url), resp.status_code, dict(resp.headers), None
+            except httpx.InvalidURL as exc:
+                return None, safe_url, 0, {}, f"Invalid URL: {exc}"
+            except (httpx.HTTPError, zlib.error, ValueError) as exc:
+                text = str(exc)
+                return None, safe_url, 0, {}, text if text.startswith("Blocked") else f"Request failed: {text}"
 
         return None, current, 0, {}, "Too many redirects."
 
     if client is not None:
         return await _run(client)
 
-    async with httpx.AsyncClient(timeout=_FETCH_TIMEOUT, follow_redirects=False) as own_client:
+    async with _guarded_client() as own_client:
         return await _run(own_client)
 
 
@@ -1276,7 +1376,7 @@ async def find_company_contacts(domain_or_url, max_pages=8, deep=True, on_progre
         res_copy["cached"] = True
         return res_copy
 
-    async with httpx.AsyncClient(timeout=_FETCH_TIMEOUT, follow_redirects=False) as client:
+    async with _guarded_client() as client:
         if on_progress:
             await on_progress(0, max_pages, f"Checking {host} homepage...")
 

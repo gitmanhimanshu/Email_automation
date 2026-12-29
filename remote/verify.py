@@ -20,7 +20,6 @@ from urllib.parse import urlparse
 
 import dns.exception
 import dns.resolver
-import httpx
 
 EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+\.)+[A-Za-z]{2,}$")
 
@@ -179,16 +178,23 @@ async def check_resume_link(url):
     if not link.startswith(("http://", "https://")):
         return False, "The resume link must be an http(s) URL."
 
-    try:
-        async with httpx.AsyncClient(
-            timeout=10.0, follow_redirects=True, headers={"User-Agent": "Mozilla/5.0"}
-        ) as client:
-            response = await client.get(link)
-    except httpx.HTTPError as exc:
-        return True, f"Could not check the link ({exc}); sending anyway."
+    # The link comes from a remote user, so it is fetched through the guarded
+    # fetch: an address inside this server's own network is refused, also when
+    # a public page redirects to it.
+    from . import attachments  # imported late: it pulls in the crawler, which imports this module
 
-    final_host = urlparse(str(response.url)).netloc.lower()
-    final_url = str(response.url).lower()
+    _body, status_code, _ctype, fetched_url, err = await attachments.fetch_public(
+        link, {"User-Agent": "Mozilla/5.0"}, max_bytes=200_000
+    )
+    if err:
+        if err.startswith("Blocked"):
+            return False, "The resume link must be a public web address."
+        if err.startswith("Invalid URL"):
+            return False, "This is not a valid web address. Check the link and try again."
+        return True, f"Could not check the link ({err}); sending anyway."
+
+    final_host = urlparse(fetched_url).netloc.lower()
+    final_url = fetched_url.lower()
 
     if any(host.split("/")[0] in final_host for host in _LOGIN_HOSTS):
         return False, (
@@ -206,24 +212,24 @@ async def check_resume_link(url):
     # Past this point only the status code is left to go on, and for Google it
     # says more about bot-blocking than about sharing. Anything short of the
     # login redirect above is inconclusive there, so the user is not blocked.
-    if _is_bot_challenging(final_url) and response.status_code >= 400:
+    if _is_bot_challenging(final_url) and status_code >= 400:
         return True, (
-            f"Google answered HTTP {response.status_code}, which it often does for "
+            f"Google answered HTTP {status_code}, which it often does for "
             "automated checks even on files shared with everyone — so this could "
             "not be confirmed either way. Double-check the file is set to "
             "'Anyone with the link'."
         )
 
-    if response.status_code in (401, 403):
+    if status_code in (401, 403):
         return False, (
             "This link is private (HTTP "
-            f"{response.status_code}). Share it so anyone with the link can view."
+            f"{status_code}). Share it so anyone with the link can view."
         )
 
-    if response.status_code == 404:
+    if status_code == 404:
         return False, "This link returns 404 — the file does not exist or was moved."
 
-    if response.status_code >= 400:
-        return True, f"Link returned HTTP {response.status_code}; could not confirm."
+    if status_code >= 400:
+        return True, f"Link returned HTTP {status_code}; could not confirm."
 
     return True, "Link is publicly reachable."
